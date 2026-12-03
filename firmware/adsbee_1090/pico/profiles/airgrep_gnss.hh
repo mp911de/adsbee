@@ -20,7 +20,7 @@ inline constexpr uint8_t kBootstrapMessageCount = 8;
 inline constexpr GNSSMessageRate kGNSSMessages[] = {
     {0x209100bb, 1},  // NMEA_ID_GGA
     {0x209100ac, 1},  // NMEA_ID_RMC
-    {0x209100c0, 0},  // NMEA_ID_GSA
+    {0x209100c0, 1},  // NMEA_ID_GSA
     {0x209100c5, 0},  // NMEA_ID_GSV
     {0x209100ca, 0},  // NMEA_ID_GLL
     {0x209100b1, 0},  // NMEA_ID_VTG

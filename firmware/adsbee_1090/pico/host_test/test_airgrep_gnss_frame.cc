@@ -33,8 +33,8 @@ std::string Payload(const std::string& frame) {
 TEST(AirgrepGnssFrame, UnknownFieldsAreEmpty) {
     NMEAParser::GNSSFix fix;
     AirgrepGnssFrame report{.fix = fix};
-    EXPECT_EQ(Frame(report), "#GNSS:0,0,0," + std::string(31, ',') + "2695\r\n");
-    EXPECT_EQ(Payload(Frame(report)), "0,0,0," + std::string(30, ','));
+    EXPECT_EQ(Frame(report), "#GNSS:0,0,,0," + std::string(32, ',') + "7431\r\n");
+    EXPECT_EQ(Payload(Frame(report)), "0,0,,0," + std::string(31, ','));
 }
 
 TEST(AirgrepGnssFrame, FullFixKeepsFieldOrder) {
@@ -43,6 +43,9 @@ TEST(AirgrepGnssFrame, FullFixKeepsFieldOrder) {
     fix.latitude_awb = FloatDegToAWB(50.5f);
     fix.longitude_awb = FloatDegToAWB(-8.25f);
     fix.altitude_ft = 1234;
+    fix.geoid_separation_valid = true;
+    fix.geoid_separation_cm = -3250;
+    fix.nav_mode = 3;
     fix.heading_deg = 271.5f;
     fix.speed_kts = 87;
     fix.num_satellites = 11;
@@ -73,6 +76,7 @@ TEST(AirgrepGnssFrame, FullFixKeepsFieldOrder) {
     sbas.satellites[1].ionosphere_correction_cm = 45;
     AirgrepGnssFrame report{.fix = fix,
                             .fix_valid = true,
+                            .nav_mode_fresh = true,
                             .epoch_valid = true,
                             .epoch_ms = 1762588800123ull,
                             .rf = &rf,
@@ -83,8 +87,17 @@ TEST(AirgrepGnssFrame, FullFixKeepsFieldOrder) {
                             .hardware = "00000A00",
                             .bbr_ok = true};
     EXPECT_EQ(Payload(Frame(report)),
-              "1,2,11,50.500000,-8.250000,1234,87,271.5,0.90,080000,1762588800123,2,1,1,"
+              "1,2,3,11,50.500000,-8.250000,1234,-107,87,271.5,0.90,080000,1762588800123,2,1,1,"
               "47,24,5,4,3,2,10,12,11,13,1,ENABLED,EGNOS,2,-312,45,MAX-M10S,ROM SPG 5.10 (7b202e),00000A00,OK");
+}
+
+TEST(AirgrepGnssFrame, GeoidSeparationRequiresValidValue) {
+    NMEAParser::GNSSFix fix;
+    fix.geoid_separation_cm = 3250;
+    AirgrepGnssFrame report{.fix = fix, .fix_valid = true};
+    EXPECT_EQ(Payload(Frame(report)).find("1,0,,0,0.000000,0.000000,0,,0,0.0,"), 0u);
+    fix.geoid_separation_valid = true;
+    EXPECT_EQ(Payload(Frame(report)).find("1,0,,0,0.000000,0.000000,0,107,0,0.0,"), 0u);
 }
 
 TEST(AirgrepGnssFrame, SbasWithoutCorrectionsAndCommasInTextStaySingleFields) {
@@ -93,7 +106,7 @@ TEST(AirgrepGnssFrame, SbasWithoutCorrectionsAndCommasInTextStaySingleFields) {
     sbas.mode = 0;  // DISABLED
     sbas.system = -1;
     AirgrepGnssFrame report{.fix = fix, .sbas = &sbas, .module = "A,B", .software = "C,,D"};
-    EXPECT_EQ(Payload(Frame(report)), "0,0,0," + std::string(22, ',') + "DISABLED,UNKNOWN,0,,,A B,C  D,,");
+    EXPECT_EQ(Payload(Frame(report)), "0,0,,0," + std::string(23, ',') + "DISABLED,UNKNOWN,0,,,A B,C  D,,");
 }
 
 TEST(AirgrepTimePing, EchoesTokenWithEpochAndPpsCount) {
@@ -131,7 +144,11 @@ TEST(AirgrepGnssFrame, StaleFixDropsPositionButKeepsTime) {
     fix.fix_quality = 1;
     fix.hdop = 12.0f;
     AirgrepGnssFrame report{.fix = fix, .fix_valid = false, .epoch_valid = true, .epoch_ms = 1798761598000ull};
-    EXPECT_EQ(Payload(Frame(report)), "0,1,3,,,,,,12.00,235958,1798761598000" + std::string(23, ','));
+    fix.nav_mode = 3;
+    EXPECT_EQ(Payload(Frame(report)), "0,1,,3,,,,,,,12.00,235958,1798761598000" + std::string(23, ','));
+    fix.nav_mode = 1;
+    report.nav_mode_fresh = true;
+    EXPECT_EQ(Payload(Frame(report)), "0,1,1,3,,,,,,,12.00,235958,1798761598000" + std::string(23, ','));
 }
 
 TEST(AirgrepGnssFrame, RejectsSmallBuffer) {

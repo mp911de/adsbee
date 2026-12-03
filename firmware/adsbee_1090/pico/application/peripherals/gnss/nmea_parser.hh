@@ -35,6 +35,7 @@ class NMEAParser {
         kSentenceChecksumFail,  // Complete sentence but checksum did not match.
         kSentenceMalformed,     // Complete sentence but could not be parsed.
         kSentenceGST,           // GST parsed and applied.
+        kSentenceGSA,
     };
 
     // Decoded GNSS fix, merged across GGA (altitude / satellites / fix quality), RMC
@@ -56,6 +57,8 @@ class NMEAParser {
         int32_t speed_kts = 0;          // Speed over ground, knots.
         uint8_t num_satellites = 0;     // Satellites used in the GGA fix.
         uint8_t fix_quality = 0;        // GGA fix quality (0 = no fix, 1 = GPS, 2 = DGPS, ...).
+        uint8_t nav_mode = 0;
+        uint32_t nav_mode_timestamp_ms = 0;
         float hdop = -1.0f;             // GGA horizontal dilution of precision, -1 when not reported.
         uint32_t last_update_timestamp_ms = 0;  // Caller-supplied timestamp of last applied fix.
     };

@@ -2,7 +2,6 @@
 
 #include "aircraft_dictionary_config.hh"
 #include "at_console_input.hh"
-#include "pico/util/queue.h"
 #include "composite_array.hh"
 #include "cpp_at.hh"
 #include "data_structures.hh"  // For PFBQueue.
@@ -347,7 +346,12 @@ class CommsManager {
     bool at_command_active_ = false;
     LogCategoryFilter log_categories_;
     uint32_t pending_comms_baud_ = 0;
-    queue_t comms_uart_rx_queue_;
+    static constexpr uint16_t kCommsUARTRxQueueLen = ADSBEE_COMMS_UART_CONSOLE ? 2048 : 1;
+    char comms_uart_rx_buffer_[kCommsUARTRxQueueLen];
+    std::atomic<uint8_t> comms_uart_rx_errors_[(kCommsUARTRxQueueLen + 7) / 8]{};
+    PFBQueue<char> comms_uart_rx_queue_{{.buf_len_num_elements = kCommsUARTRxQueueLen,
+                                        .buffer = comms_uart_rx_buffer_}};
+    bool ReadCommsUARTByte(char& c, bool& error);
     bool comms_uart_rx_overflow_ = false;
 
     // Outgoing bytes of one UART. Written on core 0 only, read by the TX interrupt (also on core 0).

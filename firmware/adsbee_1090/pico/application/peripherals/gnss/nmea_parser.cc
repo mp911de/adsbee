@@ -233,6 +233,15 @@ NMEAParser::SentenceType NMEAParser::ParseLine() {
     if (strncmp(type, "GGA", 3) == 0) {
         return ParseGGA(fields, num_fields);
     }
+    if (strncmp(type, "GSA", 3) == 0) {
+        fix_.nav_mode = 0;
+        if (num_fields < 3) return kSentenceMalformed;
+        const char* mode = fields[2];
+        if (mode[0] < '1' || mode[0] > '3' || mode[1] != '\0') return kSentenceMalformed;
+        fix_.nav_mode = mode[0] - '0';
+        fix_.nav_mode_timestamp_ms = timestamp_ms_;
+        return kSentenceGSA;
+    }
     if (strncmp(type, "RMC", 3) == 0) {
         return ParseRMC(fields, num_fields);
     }

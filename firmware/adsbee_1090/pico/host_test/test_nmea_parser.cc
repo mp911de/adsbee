@@ -21,6 +21,23 @@ NMEAParser::SentenceType FeedSentence(NMEAParser& parser, const char* sentence) 
 
 }  // namespace
 
+TEST(NMEAParser, ParsesGSANavModeAcrossTalkers) {
+    NMEAParser parser;
+    parser.SetTimestampMs(1234);
+    EXPECT_EQ(FeedSentence(parser, "$GNGSA,A,3,01,11,31,14,22,32,04,25,03,,,,1.56,0.91,1.27*15\r\n"), NMEAParser::kSentenceGSA);
+    EXPECT_EQ(parser.fix().nav_mode, 3);
+    EXPECT_EQ(FeedSentence(parser, "$GPGSA,M,2,,,,,,,,,,,,,,,,1\r\n"), NMEAParser::kSentenceGSA);
+    EXPECT_EQ(parser.fix().nav_mode, 2);
+    EXPECT_EQ(FeedSentence(parser, "$GLGSA,A,1,,,,,,,,,,,,,,,,2\r\n"), NMEAParser::kSentenceGSA);
+    EXPECT_EQ(parser.fix().nav_mode, 1);
+    EXPECT_EQ(parser.fix().nav_mode_timestamp_ms, 1234u);
+    EXPECT_EQ(parser.fix().last_update_timestamp_ms, 0u);
+    for (const char* sentence : {"$GNGSA,A,\r\n", "$GNGSA,A,4\r\n", "$GNGSA,A,20\r\n"}) {
+        EXPECT_EQ(FeedSentence(parser, sentence), NMEAParser::kSentenceMalformed);
+        EXPECT_EQ(parser.fix().nav_mode, 0);
+    }
+}
+
 TEST(NMEAParser, ParsesGPGGA) {
     NMEAParser parser;
     parser.SetTimestampMs(1000);

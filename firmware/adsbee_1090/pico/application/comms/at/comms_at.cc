@@ -78,11 +78,7 @@ bool CommsManager::ReadATByte(char& c, bool& error) {
     switch (at_source_) {
         case ATSource::kUART: {
             if constexpr (!ADSBEE_COMMS_UART_CONSOLE) return false;
-            uint16_t value;
-            if (!queue_try_remove(&comms_uart_rx_queue_, &value)) return false;
-            c = static_cast<char>(value);
-            error = (value & 0xF00) != 0;
-            return true;
+            return ReadCommsUARTByte(c, error);
         }
         case ATSource::kNetwork:
             return esp32_console_rx_queue.Dequeue(c);

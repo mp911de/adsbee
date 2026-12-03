@@ -4,6 +4,7 @@
 
 #include "buffer_utils.hh"
 #include "geo_utils.hh"
+#include "unit_conversions.hh"
 #include "utc_time.hh"
 
 namespace {
@@ -19,13 +20,19 @@ size_t AppendField(char* frame, size_t capacity, size_t length, const char* text
 
 size_t AirgrepGnssFrame::Format(char* frame, size_t capacity) const {
     if (!frame || capacity < kFrameMaxLen + 1) return 0;
-    char position[64] = ",,,,";
+    char nav_mode[2] = "";
+    if (nav_mode_fresh && fix.nav_mode) nav_mode[0] = '0' + fix.nav_mode;
+    char position[80] = ",,,,,";
     if (fix_valid) {
         char lat[kAWBDegStrMaxLen], lon[kAWBDegStrMaxLen];
         FormatAWBDeg(lat, sizeof(lat), fix.latitude_awb, 6);
         FormatAWBDeg(lon, sizeof(lon), fix.longitude_awb, 6);
-        snprintf(position, sizeof(position), "%s,%s,%ld,%ld,%.1f", lat, lon,
-                 static_cast<long>(fix.altitude_ft), static_cast<long>(fix.speed_kts), fix.heading_deg);
+        char separation[12] = "";
+        if (fix.geoid_separation_valid) {
+            snprintf(separation, sizeof(separation), "%ld", static_cast<long>(CentimetersToFeetRounded(fix.geoid_separation_cm)));
+        }
+        snprintf(position, sizeof(position), "%s,%s,%ld,%s,%ld,%.1f", lat, lon,
+                 static_cast<long>(fix.altitude_ft), separation, static_cast<long>(fix.speed_kts), fix.heading_deg);
     }
     char hdop[8] = "";
     if (fix.hdop >= 0.0f) snprintf(hdop, sizeof(hdop), "%.2f", fix.hdop);
@@ -51,8 +58,8 @@ size_t AirgrepGnssFrame::Format(char* frame, size_t capacity) const {
                  M10Strings::SbasSystem(sbas->system), sbas->count, corrections);
     }
 
-    int header = snprintf(frame, capacity, "#GNSS:%u,%u,%u,%s,%s,%s,%s,%s,%s,%s,", fix_valid ? 1 : 0,
-                          fix.fix_quality, fix.num_satellites, position, hdop, utc, epoch, radio, sky, augmentation);
+    int header = snprintf(frame, capacity, "#GNSS:%u,%u,%s,%u,%s,%s,%s,%s,%s,%s,%s,", fix_valid ? 1 : 0,
+                          fix.fix_quality, nav_mode, fix.num_satellites, position, hdop, utc, epoch, radio, sky, augmentation);
     if (header <= 0 || static_cast<size_t>(header) >= capacity) return 0;
     size_t length = header;
     const char* texts[] = {module, software, hardware, bbr_ok ? "OK" : ""};

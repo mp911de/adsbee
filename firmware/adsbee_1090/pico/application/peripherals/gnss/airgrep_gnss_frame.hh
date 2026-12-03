@@ -9,8 +9,8 @@
 
 // One airgrep #GNSS frame, the push replacement for AT+GNSS_FIX? and AT+GNSS_STATUS?.
 // Payload fields in order, plain decimal unless noted, empty when unknown or stale:
-//   fix (0/1, valid and fresh), quality (GGA fix quality), sats (used in fix), lat (deg, 6 decimals), lon (deg),
-//   alt (ft MSL), speed (kt over ground), track (deg true, 1 decimal), hdop (2 decimals), utc (HHMMSS),
+//   fix (0/1, valid and fresh), quality (GGA fix quality), nav_mode (GSA), sats (used in fix), lat, lon (deg, 6 decimals),
+//   alt (ft MSL), geoid separation (ft), speed (kt over ground), track (deg true, 1 decimal), hdop (2 decimals), utc (HHMMSS),
 //   epoch (UTC unix ms), antenna, antenna_power, jamming (UBX-MON-RF codes, as in #M10 MON frames),
 //   max_cno (dBHz), sats seen, no_signal, searching, acquired, unusable, locked, ephemeris, used, healthy, unhealthy,
 //   sbas_mode, sbas_system (strings as AT+GNSS_STATUS? prints them), sbas_satellites, sbas_prc_cm, sbas_ic_cm,
@@ -21,6 +21,7 @@ struct AirgrepGnssFrame {
 
     const NMEAParser::GNSSFix& fix;
     bool fix_valid = false;
+    bool nav_mode_fresh = false;
     bool epoch_valid = false;
     uint64_t epoch_ms = 0;
     const M10Diagnostics::RfStatus* rf = nullptr;

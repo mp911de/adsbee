@@ -36,7 +36,6 @@ bool CommsManager::Init() {
     uart_set_format(config_.comms_uart_handle, 8, 1, ADSBEE_COMMS_UART_PARITY);
     uart_set_hw_flow(config_.comms_uart_handle, false, false);
     if constexpr (ADSBEE_COMMS_UART_CONSOLE) {
-        queue_init(&comms_uart_rx_queue_, sizeof(uint16_t), 2048);
         uart_set_irq_enables(config_.comms_uart_handle, true, false);
     }
 
@@ -68,9 +67,31 @@ bool CommsManager::Init() {
 void CommsManager::HandleCommsUARTIRQ() {
     while (uart_is_readable(config_.comms_uart_handle)) {
         uint16_t value = uart_get_hw(config_.comms_uart_handle)->dr;
-        if (comms_uart_rx_overflow_) value |= UART_UARTDR_OE_BITS;
-        comms_uart_rx_overflow_ = !queue_try_add(&comms_uart_rx_queue_, &value);
+        char* slot = comms_uart_rx_queue_.Back();
+        if (!slot) {
+            comms_uart_rx_overflow_ = true;
+            continue;
+        }
+        *slot = static_cast<char>(value);
+        size_t index = slot - comms_uart_rx_buffer_;
+        uint8_t mask = 1u << (index % 8);
+        auto& flags = comms_uart_rx_errors_[index / 8];
+        uint8_t bits = flags.load(std::memory_order_relaxed);
+        flags.store((comms_uart_rx_overflow_ || (value & 0xF00)) ? bits | mask : bits & ~mask,
+                    std::memory_order_relaxed);
+        comms_uart_rx_overflow_ = false;
+        comms_uart_rx_queue_.Push();
     }
+}
+
+bool CommsManager::ReadCommsUARTByte(char& c, bool& error) {
+    const char* slot = comms_uart_rx_queue_.Front();
+    if (!slot) return false;
+    size_t index = slot - comms_uart_rx_buffer_;
+    c = *slot;
+    error = (comms_uart_rx_errors_[index / 8].load(std::memory_order_relaxed) & (1u << (index % 8))) != 0;
+    comms_uart_rx_queue_.Pop();
+    return true;
 }
 
 void CommsManager::InitGNSSUART() {
@@ -144,6 +165,7 @@ void CommsManager::UpdateGNSSReport() {
     if (at_command_active_ || !gnss || now_ms - last_gnss_report_timestamp_ms_ < kGNSSReportIntervalMs) return;
     last_gnss_report_timestamp_ms_ = now_ms;
     AirgrepGnssFrame report{.fix = gnss->fix(), .fix_valid = gnss->HasValidFix()};
+    report.nav_mode_fresh = now_ms - report.fix.nav_mode_timestamp_ms < GNSSReceiver::kFixStaleTimeoutMs;
     report.epoch_valid = gnss->GetUTCUnixMs(report.epoch_ms);
     if (UbloxMAXM10* m10 = gnss->M10()) {
         if (m10->rf().IsFresh(now_ms)) report.rf = &m10->rf().value;
@@ -428,10 +450,8 @@ bool CommsManager::iface_getc(SettingsManager::SerialInterface iface, char& c) {
                     c = uart_getc(config_.comms_uart_handle);
                     return true;
                 }
-                uint16_t value;
-                if (!queue_try_remove(&comms_uart_rx_queue_, &value)) return false;
-                c = static_cast<char>(value);
-                return (value & 0xF00) == 0;
+                bool error;
+                return ReadCommsUARTByte(c, error) && !error;
             }
             break;
         case SettingsManager::kGNSSUART:
