@@ -6,6 +6,9 @@
 #include "cpu_utils.hh"
 #include "esp32.hh"
 #include "airgrep_gnss_frame.hh"
+#ifdef AIRGREP
+#include "../../profiles/airgrep_gnss.hh"
+#endif
 #include "gnss_interface.hh"
 #include "hardware/irq.h"
 #include "pico/printf.h"  // For vfctprintf.
@@ -162,7 +165,7 @@ void CommsManager::UpdateGNSSDiagnostics() {
 #ifdef AIRGREP
 void CommsManager::UpdateGNSSReport() {
     uint32_t now_ms = get_time_since_boot_ms();
-    if (at_command_active_ || !gnss || now_ms - last_gnss_report_timestamp_ms_ < kGNSSReportIntervalMs) return;
+    if (at_command_active_ || !gnss || now_ms - last_gnss_report_timestamp_ms_ < airgrep::kNavigationIntervalMs) return;
     last_gnss_report_timestamp_ms_ = now_ms;
     AirgrepGnssFrame report{.fix = gnss->fix(), .fix_valid = gnss->HasValidFix()};
     report.nav_mode_fresh = now_ms - report.fix.nav_mode_timestamp_ms < GNSSReceiver::kFixStaleTimeoutMs;

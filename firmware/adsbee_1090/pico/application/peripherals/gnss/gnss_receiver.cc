@@ -9,6 +9,9 @@
 #include "hal.hh"               // For get_time_since_boot_ms().
 #include "ublox_max_m10_telemetry.hh"
 #include "utc_time.hh"
+#ifdef AIRGREP
+#include "../../../profiles/airgrep_gnss.hh"
+#endif
 
 void GNSSReceiver::ParkTx() {
     gpio_set_dir(config_.uart_tx_pin, GPIO_IN);
@@ -318,14 +321,19 @@ void GNSSReceiver::LabelPPSEdge() {
     PPSClock::Edge latest, previous;
     uint32_t num_edges = adsbee.GetPPSEdges(latest, previous) - pps_start_count_;
     const uint32_t now_us = time_us_32();
-    uint64_t utc_ms;
-    if (num_edges && parser_.GetLastUTCUnixMs(utc_ms)) {
-        device_clock_.Label(latest.time_us, now_us, utc_ms);
+    uint16_t max_offset_ms = 0;
+#ifdef AIRGREP
+    if (module_type_ == BSP::kGNSSModuleUbloxMAXM10) max_offset_ms = airgrep::kNavigationIntervalMs / 2 - 1;
+#endif
+    uint64_t unix_seconds = 0;
+    auto label = parser_.GetRMCPPSLabel(unix_seconds, max_offset_ms);
+    if (label == NMEAParser::PPSLabel::BetweenPulses) return;
+    if (num_edges && label != NMEAParser::PPSLabel::Invalid) {
+        device_clock_.Label(latest.time_us, now_us, unix_seconds * 1000);
     } else {
         device_clock_.Invalidate();
     }
-    uint64_t unix_seconds = 0;
-    bool rmc_valid = parser_.GetRMCUnixSeconds(unix_seconds);
+    bool rmc_valid = label == NMEAParser::PPSLabel::Fix;
     PPSClock::Result result =
         pps_clock_.OnRMC(rmc_valid, parser_.RMCIsLeapSecond(), unix_seconds, num_edges, latest, previous, now_us);
     if (result == PPSClock::kRestarted || result == PPSClock::kLeapSecond) pps_restarted_ = true;

@@ -15,17 +15,18 @@ inline constexpr uint8_t AIRGREP_REV_A_ANT_OPEN_PIN = 2;
 inline constexpr uint8_t AIRGREP_REV_A_ANT_SHORT_PIN = 3;
 // The first eight entries quiet UART1 before the remaining message rates are applied.
 inline constexpr uint8_t kBootstrapMessageCount = 8;
+inline constexpr uint16_t kNavigationIntervalMs = 500;
 
 // UART1 output selection for M10 SPG 5.10. Rejected disabled outputs are optional.
 inline constexpr GNSSMessageRate kGNSSMessages[] = {
     {0x209100bb, 1},  // NMEA_ID_GGA
     {0x209100ac, 1},  // NMEA_ID_RMC
-    {0x209100c0, 1},  // NMEA_ID_GSA
+    {0x209100c0, 2},  // NMEA_ID_GSA
     {0x209100c5, 0},  // NMEA_ID_GSV
     {0x209100ca, 0},  // NMEA_ID_GLL
     {0x209100b1, 0},  // NMEA_ID_VTG
-    {0x2091035a, 5},  // UBX_MON_RF
-    {0x20910016, 5},  // UBX_NAV_SAT
+    {0x2091035a, 10}, // UBX_MON_RF
+    {0x20910016, 10}, // UBX_NAV_SAT
     {0x209100a7, 0},  // NMEA_ID_DTM
     {0x209100de, 0},  // NMEA_ID_GBS
     {0x209100b6, 0},  // NMEA_ID_GNS
@@ -58,7 +59,7 @@ inline constexpr GNSSMessageRate kGNSSMessages[] = {
     {0x20910025, 0},  // UBX_NAV_POSECEF
     {0x2091002a, 0},  // UBX_NAV_POSLLH
     {0x20910007, 0},  // UBX_NAV_PVT
-    {0x2091006b, 5},  // UBX_NAV_SBAS
+    {0x2091006b, 10}, // UBX_NAV_SBAS
     {0x20910346, 0},  // UBX_NAV_SIG
     {0x20910337, 0},  // UBX_NAV_SLAS
     {0x2091001b, 0},  // UBX_NAV_STATUS

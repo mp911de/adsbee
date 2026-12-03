@@ -336,7 +336,7 @@ void UbloxMAXM10::ApplyRuntimeMessageConfig(uint8_t layers) {
 #ifdef AIRGREP
 bool UbloxMAXM10::ConfigureAirgrep(uint8_t layers) {
     bool msgs = ConfigureAirgrepMessages(layers);
-    bool meas = CfgValSetU2(kCfgRateMeas, 1000, layers);
+    bool meas = CfgValSetU2(kCfgRateMeas, airgrep::kNavigationIntervalMs, layers);
     bool navrate = CfgValSetU2(kCfgRateNav, 1, layers);
 
     uint64_t sbas_configured = 0;

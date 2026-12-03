@@ -5,6 +5,8 @@
 #include "awb_test_utils.hh"
 #include "gtest/gtest.h"
 #include "nmea_parser.hh"
+#include "pps_clock.hh"
+#include "../profiles/airgrep_gnss.hh"
 
 namespace {
 
@@ -365,4 +367,37 @@ TEST(NMEAParser, RMCUnixSecondsNeedsFixDateAndWholeSecond) {
     FeedSentence(parser, "$GNRMC,235960.00,A,4807.038,N,01131.000,E,0.0,,311226,,,A*62\r\n");
     EXPECT_FALSE(parser.GetRMCUnixSeconds(unix_seconds));
     EXPECT_TRUE(parser.RMCIsLeapSecond());
+}
+
+TEST(NMEAParser, AirgrepPPSLabelsAcrossMidnight) {
+    NMEAParser parser;
+    DevicePPSClock clock;
+    constexpr uint16_t max_offset_ms = airgrep::kNavigationIntervalMs / 2 - 1;
+    constexpr uint64_t midnight = 1798761600;
+    for (int offset_ms : {-50, -30, -20, -10, -1, 0, 1, 10, 20, 30, 50}) {
+        SCOPED_TRACE(offset_ms);
+        char rmc[96];
+        snprintf(rmc, sizeof(rmc), "$GNRMC,%s.%03d,A,,,,,,,%s,,,A\r\n",
+                 offset_ms < 0 ? "235959" : "000000", (1000 + offset_ms) % 1000,
+                 offset_ms < 0 ? "311226" : "010127");
+        ASSERT_EQ(FeedSentence(parser, rmc), NMEAParser::kSentenceRMC);
+        uint64_t seconds = 0;
+        ASSERT_EQ(parser.GetRMCPPSLabel(seconds, max_offset_ms), NMEAParser::PPSLabel::Fix);
+        ASSERT_EQ(seconds, midnight);
+        clock.Label(1000000, 1085000, seconds * 1000);
+        uint64_t utc_ms = 0;
+        ASSERT_TRUE(parser.GetUTCUnixMs(0, utc_ms));
+        EXPECT_EQ(utc_ms, midnight * 1000 + offset_ms);
+        snprintf(rmc, sizeof(rmc), "$GNRMC,000000.%03d,A,,,,,,,010127,,,A\r\n", 500 + offset_ms);
+        ASSERT_EQ(FeedSentence(parser, rmc), NMEAParser::kSentenceRMC);
+        EXPECT_EQ(parser.GetRMCPPSLabel(seconds, max_offset_ms), NMEAParser::PPSLabel::BetweenPulses);
+        ASSERT_TRUE(clock.GetUTCUnixMs(1550000, utc_ms));
+        EXPECT_EQ(utc_ms, midnight * 1000 + 550);
+    }
+    for (const char* time : {"000000.250", "000000.750"}) {
+        std::string rmc = std::string("$GNRMC,") + time + ",A,,,,,,,010127,,,A\r\n";
+        FeedSentence(parser, rmc.c_str());
+        uint64_t seconds = 0;
+        EXPECT_EQ(parser.GetRMCPPSLabel(seconds, max_offset_ms), NMEAParser::PPSLabel::BetweenPulses);
+    }
 }

@@ -70,11 +70,8 @@ class NMEAParser {
     // Extrapolate a recent dated RMC sample, independently of GGA time and position freshness.
     bool GetUTCUnixMs(uint32_t now_ms, uint64_t& utc_unix_ms) const;
     void InvalidateUTC() { utc_valid_ = false; }
-    // UTC of the last RMC, without extrapolation.
-    bool GetLastUTCUnixMs(uint64_t& utc_unix_ms) const {
-        utc_unix_ms = utc_unix_ms_;
-        return utc_valid_;
-    }
+    enum class PPSLabel { Invalid, BetweenPulses, TimeOnly, Fix };
+    PPSLabel GetRMCPPSLabel(uint64_t& unix_seconds, uint16_t max_offset_ms) const;
 
     /**
      * Feed a single received byte into the parser.
@@ -100,8 +97,7 @@ class NMEAParser {
      * @retval True if that RMC reported a fix (status A) with a date, on a whole second below 60.
      */
     bool GetRMCUnixSeconds(uint64_t& unix_seconds) const {
-        unix_seconds = utc_unix_ms_ / 1000;
-        return rmc_time_valid_;
+        return GetRMCPPSLabel(unix_seconds, 0) == PPSLabel::Fix;
     }
 
     // True if the last RMC sentence was on a leap second (second 60), which POSIX time can't represent.
@@ -130,6 +126,6 @@ class NMEAParser {
     bool utc_valid_ = false;
     uint64_t utc_unix_ms_ = 0;
     uint32_t utc_update_timestamp_ms_ = 0;
-    bool rmc_time_valid_ = false;
+    bool rmc_status_active_ = false;
     bool rmc_leap_second_ = false;
 };

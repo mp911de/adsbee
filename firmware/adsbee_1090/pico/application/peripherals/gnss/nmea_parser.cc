@@ -286,7 +286,7 @@ NMEAParser::SentenceType NMEAParser::ParseGGA(const char* const* fields, uint8_t
 //   0: address  1: UTC time  2: status (A=valid, V=void)  3: lat  4: N/S  5: lon  6: E/W
 //   7: speed over ground (knots)  8: course over ground (deg)  9: date  ... (trailing fields vary)
 NMEAParser::SentenceType NMEAParser::ParseRMC(const char* const* fields, uint8_t num_fields) {
-    rmc_time_valid_ = false;
+    rmc_status_active_ = false;
     rmc_leap_second_ = false;
     if (num_fields < 10) {
         utc_valid_ = false;
@@ -301,7 +301,7 @@ NMEAParser::SentenceType NMEAParser::ParseRMC(const char* const* fields, uint8_t
     // POSIX time cannot represent a leap second. Wait for the next ordinary RMC sample.
     utc_valid_ = status_known && time_valid && time.second < 60 && ParseUTCDate(fields[9], days_since_epoch);
     rmc_leap_second_ = status_valid && time_valid && time.second == 60;
-    rmc_time_valid_ = status_valid && utc_valid_ && time.millisecond == 0;
+    rmc_status_active_ = status_valid;
     if (utc_valid_) {
         utc_unix_ms_ = (static_cast<uint64_t>(days_since_epoch) * 86400 + time.hour * 3600 + time.minute * 60 +
                         time.second) * 1000 + time.millisecond;
@@ -325,6 +325,14 @@ NMEAParser::SentenceType NMEAParser::ParseRMC(const char* const* fields, uint8_t
         fix_.valid = false;
     }
     return kSentenceRMC;
+}
+
+NMEAParser::PPSLabel NMEAParser::GetRMCPPSLabel(uint64_t& unix_seconds, uint16_t max_offset_ms) const {
+    if (!utc_valid_) return PPSLabel::Invalid;
+    uint16_t fraction_ms = utc_unix_ms_ % 1000;
+    if (fraction_ms > max_offset_ms && 1000 - fraction_ms > max_offset_ms) return PPSLabel::BetweenPulses;
+    unix_seconds = (utc_unix_ms_ + 500) / 1000;
+    return rmc_status_active_ ? PPSLabel::Fix : PPSLabel::TimeOnly;
 }
 
 // GST field layout (talker-agnostic):
