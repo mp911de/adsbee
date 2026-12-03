@@ -541,14 +541,20 @@ bool ModeSAircraft::ApplySurfacePositionMessage(const ModeSADSBPacket& packet, u
     return true;
 }
 
+void ModeSAircraft::InvalidateDerivedGNSSAltitude() {
+    if (gnss_altitude_derived_) {
+        WriteBitFlag(kBitFlagGNSSAltitudeValid, false);
+        WriteBitFlag(kBitFlagUpdatedGNSSAltitude, true);
+        gnss_altitude_derived_ = false;
+    }
+}
+
 void ModeSAircraft::SetBaroAltitude(int32_t altitude_ft) {
     bool valid = altitude_ft > kAltitudeDecodeErrorInvalid;
     if (valid) {
         baro_altitude_ft = altitude_ft;
-    } else if (altitude_source != ADSBTypes::kAltitudeSourceGNSS) {
-        // The GNSS altitude was derived from the barometric altitude.
-        WriteBitFlag(kBitFlagGNSSAltitudeValid, false);
-        WriteBitFlag(kBitFlagUpdatedGNSSAltitude, true);
+    } else {
+        InvalidateDerivedGNSSAltitude();
     }
     WriteBitFlag(kBitFlagBaroAltitudeValid, valid);
     WriteBitFlag(kBitFlagUpdatedBaroAltitude, true);
@@ -564,6 +570,7 @@ void ModeSAircraft::ApplyADSBBaroAltitude(const ModeSADSBPacket& packet) {
 }
 
 bool ModeSAircraft::ApplyNoPositionMessage(const ModeSADSBPacket& packet) {
+    ClearCPRPackets();
     WriteBitFlag(kBitFlagPositionValid, false);  // The position subfields carry no information.
     ApplyADSBBaroAltitude(packet);
     return true;
@@ -706,6 +713,7 @@ bool ModeSAircraft::ApplyAirbornePositionMessage(const ModeSADSBPacket& packet, 
             ApplyADSBBaroAltitude(packet);
             break;
         case ModeSADSBPacket::TypeCode::kTypeCodeAirbornePositionGNSSAlt: {
+            gnss_altitude_derived_ = false;
             // GNSS height (HAE) uses the same Q bit / Gillham encoding as barometric altitude, not meters.
             // DO-260B 2.2.3.2.3.4.2.
             int32_t temp_gnss_altitude_ft =
@@ -858,7 +866,6 @@ bool ModeSAircraft::ApplyAirborneVelocitiesMessage(const ModeSADSBPacket& packet
     WriteBitFlag(ModeSAircraft::BitFlag::kBitFlagUpdatedHorizontalSpeed, true);
     last_velocity_update_ms = get_time_since_boot_ms();
 
-    // Decode vertical rate. All zeros: not available, which marks the last rate of either source invalid.
     int vertical_rate_magnitude_fpm = packet.GetNBitWordFromMessage(9, 37);
     bool vertical_rate_available = vertical_rate_magnitude_fpm != 0;
     bool vertical_rate_is_baro = packet.GetNBitWordFromMessage(1, 35) == ADSBTypes::kVerticalRateSourceBaro;
@@ -866,10 +873,10 @@ bool ModeSAircraft::ApplyAirborneVelocitiesMessage(const ModeSADSBPacket& packet
         int32_t vertical_rate_fpm =
             (vertical_rate_magnitude_fpm - 1) * 64 * (packet.GetNBitWordFromMessage(1, 36) ? -1 : 1);
         (vertical_rate_is_baro ? baro_vertical_rate_fpm : gnss_vertical_rate_fpm) = vertical_rate_fpm;
-        WriteBitFlag(vertical_rate_is_baro ? kBitFlagUpdatedBaroVerticalRate : kBitFlagUpdatedGNSSVerticalRate, true);
     }
-    WriteBitFlag(kBitFlagBaroVerticalRateValid, vertical_rate_available && vertical_rate_is_baro);
-    WriteBitFlag(kBitFlagGNSSVerticalRateValid, vertical_rate_available && !vertical_rate_is_baro);
+    WriteBitFlag(vertical_rate_is_baro ? kBitFlagBaroVerticalRateValid : kBitFlagGNSSVerticalRateValid,
+                 vertical_rate_available);
+    WriteBitFlag(vertical_rate_is_baro ? kBitFlagUpdatedBaroVerticalRate : kBitFlagUpdatedGNSSVerticalRate, true);
 
     // Decode altitude difference between GNSS and barometric altitude.
     // ME[49] - Difference From Baro Altitude Sign, ME[50-56] - Difference From Baro Altitude (7 bits, 25ft resolution).
@@ -887,16 +894,14 @@ bool ModeSAircraft::ApplyAirborneVelocitiesMessage(const ModeSADSBPacket& packet
     // least 3137.5ft, so the geometric altitude can't be derived from it (DO-260C N.4.2.4.a).
     bool difference_available =
         encoded_gnss_alt_baro_alt_difference_ft != 0 && encoded_gnss_alt_baro_alt_difference_ft != 0b1111111;
-    if (altitude_source != ADSBTypes::kAltitudeSourceGNSS) {
-        bool derived = difference_available && altitude_source == ADSBTypes::kAltitudeSourceBaro &&
-                       HasBitFlag(kBitFlagBaroAltitudeValid);
-        if (derived) {
-            gnss_altitude_ft = baro_altitude_ft +
-                               (encoded_gnss_alt_baro_alt_difference_ft - 1) * 25 * (gnss_alt_below_baro_alt ? -1 : 1);
-            WriteBitFlag(kBitFlagUpdatedGNSSAltitude, true);
-        }
-        // Without a difference the last derived altitude is kept but no longer valid.
-        WriteBitFlag(kBitFlagGNSSAltitudeValid, derived);
+    if (!difference_available) {
+        InvalidateDerivedGNSSAltitude();
+    } else if (altitude_source == ADSBTypes::kAltitudeSourceBaro && HasBitFlag(kBitFlagBaroAltitudeValid)) {
+        gnss_altitude_ft = baro_altitude_ft +
+                           (encoded_gnss_alt_baro_alt_difference_ft - 1) * 25 * (gnss_alt_below_baro_alt ? -1 : 1);
+        gnss_altitude_derived_ = true;
+        WriteBitFlag(kBitFlagGNSSAltitudeValid, true);
+        WriteBitFlag(kBitFlagUpdatedGNSSAltitude, true);
     }
 
     return decode_successful;

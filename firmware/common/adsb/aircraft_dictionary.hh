@@ -550,6 +550,8 @@ class ModeSAircraft : public Aircraft {
    private:
     // Applies the barometric altitude subfield of a TC = 0 or TC = 9-18 message.
     void ApplyADSBBaroAltitude(const ModeSADSBPacket& packet);
+    void InvalidateDerivedGNSSAltitude();
+    bool gnss_altitude_derived_ = false;
 
     bool adsb_air_ground_heard_ = false;  // An ADS-B message has given air/ground (last_adsb_air_ground_ms is set).
     bool air_ground_known_ = false;       // An ADS-B message or Mode S reply has given air/ground.

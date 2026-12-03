@@ -2276,9 +2276,14 @@ TEST_F(ValidityFlags, NoPositionMessageMarksPositionInvalid) {
     aircraft->latitude_awb = 1234;
     aircraft->longitude_awb = 5678;
     aircraft->WriteBitFlag(ModeSAircraft::kBitFlagPositionValid, true);
+    ASSERT_TRUE(aircraft->SetCPRLatLon(100, 200, false, 1000));
+    ASSERT_TRUE(aircraft->SetCPRLatLon(101, 201, true, 1100));
+    ASSERT_TRUE(aircraft->CanDecodePosition());
 
     EXPECT_TRUE(Ingest(kNoPositionWithAltitude));
     EXPECT_FALSE(Has(ModeSAircraft::kBitFlagPositionValid));
+    ASSERT_TRUE(aircraft->SetCPRLatLon(102, 202, false, 1200));
+    EXPECT_FALSE(aircraft->CanDecodePosition());
     EXPECT_EQ(aircraft->latitude_awb, 1234u);  // The last position is kept.
     EXPECT_EQ(aircraft->longitude_awb, 5678u);
     EXPECT_TRUE(Has(ModeSAircraft::kBitFlagBaroAltitudeValid));
@@ -2303,9 +2308,11 @@ TEST_F(ValidityFlags, VerticalRateNotAvailable) {
     EXPECT_EQ(aircraft->baro_vertical_rate_fpm, 640);
     EXPECT_TRUE(Has(ModeSAircraft::kBitFlagHorizontalSpeedValid));  // The rest of the message still applies.
 
-    // A rate from the other source replaces the last one.
     Ingest(kVelocityBaroRate);
     Ingest(kVelocityGNSSRate);
+    EXPECT_TRUE(Has(ModeSAircraft::kBitFlagBaroVerticalRateValid));
+    EXPECT_TRUE(Has(ModeSAircraft::kBitFlagGNSSVerticalRateValid));
+    Ingest(kVelocityNoRate);
     EXPECT_FALSE(Has(ModeSAircraft::kBitFlagBaroVerticalRateValid));
     EXPECT_TRUE(Has(ModeSAircraft::kBitFlagGNSSVerticalRateValid));
     EXPECT_EQ(aircraft->gnss_vertical_rate_fpm, 640);
@@ -2349,7 +2356,11 @@ TEST_F(ValidityFlags, DerivedGNSSAltitudeNeedsDifference) {
 
     // A GNSS altitude from a position message doesn't depend on the difference.
     Ingest(kPositionGNSSAltitude);
+    Ingest(kNoPositionWithAltitude);
     Ingest(kVelocityBaroRate);
+    EXPECT_TRUE(Has(ModeSAircraft::kBitFlagGNSSAltitudeValid));
+    Ingest(kPositionNoAltitude);
+    EXPECT_FALSE(Has(ModeSAircraft::kBitFlagBaroAltitudeValid));
     EXPECT_TRUE(Has(ModeSAircraft::kBitFlagGNSSAltitudeValid));
     EXPECT_EQ(aircraft->gnss_altitude_ft, 5200);
 }

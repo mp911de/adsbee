@@ -111,7 +111,7 @@ uint16_t FlarmReports::WriteGDL90(size_t index, uint8_t* buf, size_t capacity, u
     data.speed_kts = r.speed * 0.194384449f;
     data.vertical_rate_fpm = r.climb * 19.6850394f;
     data.SetMiscIndicator(GDL90Reporter::GDL90TargetReportData::kMiscIndicatorTTIsTrueTrackAngle,
-                          false, r.movement != 1);
+                          r.movement != 1);
     data.navigation_integrity_category = r.nic <= 11 ? MIN(r.nic, 8) : 0;
     if (r.hacc < 30 && r.vacc < 16) data.navigation_accuracy_category_position = 11;
     else if (r.hacc < 100 && r.vacc < 60) data.navigation_accuracy_category_position = 10;
