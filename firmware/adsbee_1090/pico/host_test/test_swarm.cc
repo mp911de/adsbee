@@ -558,11 +558,14 @@ TEST(SwarmRecorder, DictionaryRecordsConfirmedPositions) {
     EXPECT_EQ(recorder.stats.aircraft_max, 1);
     EXPECT_EQ(recorder.UniqueAircraft(), 1);
 
-    // Moved to 48.4 N: confirmed, recorded on the next Update().
     for (int i = 0; i < 2; i++) {
         ingest("8DBEE001589B804445F17E39A3D0");
         ingest("8DBEE001589B87BA99D79C52EE84");
     }
+    dictionary.Update(get_time_since_boot_ms());
+    EXPECT_EQ(num_bins(), 0);
+    ingest("8DBEE001589B80444DF17E5701D8");
+    ingest("8DBEE001589B87BAA1D79CA474B5");
     dictionary.Update(get_time_since_boot_ms());
     ModeSAircraft* aircraft =
         dictionary.GetAircraftPtr<ModeSAircraft>(Aircraft::ICAOToUID(0xBEE001, Aircraft::kAircraftTypeModeS), false);

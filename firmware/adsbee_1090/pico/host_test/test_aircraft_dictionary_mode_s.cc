@@ -574,6 +574,13 @@ TEST(AircraftDictionary, IngestAirborneVelocityMessageNotAvailable) {
     EXPECT_EQ(aircraft->speed_kts, 141);
     EXPECT_NEAR(aircraft->direction_deg, 45.0f, 0.01f);
 
+    tpacket = DecodedModeSPacket("8DABCDEF99000100200000C624F4");
+    ASSERT_TRUE(dictionary.IngestDecodedModeSPacket(tpacket));
+    EXPECT_TRUE(aircraft->HasBitFlag(ModeSAircraft::kBitFlagHorizontalSpeedValid));
+    EXPECT_EQ(aircraft->speed_kts, 0);
+    EXPECT_FALSE(aircraft->HasBitFlag(ModeSAircraft::kBitFlagDirectionValid));
+    EXPECT_NEAR(aircraft->direction_deg, 45.0f, 0.01f);
+
     // Subtype 1 with the east-west velocity subfield set to 0 (not available): neither speed nor track is known.
     tpacket = DecodedModeSPacket((char*)"8DABCDEF9900000CB00000FD855A");
     ASSERT_TRUE(tpacket.is_valid);
@@ -599,7 +606,6 @@ TEST(AircraftDictionary, IngestAirborneVelocityMessageNotAvailable) {
     EXPECT_TRUE(aircraft->HasBitFlag(ModeSAircraft::BitFlag::kBitFlagDirectionValid));
     EXPECT_NEAR(aircraft->direction_deg, 90.0f, 0.01f);
 }
-
 
 TEST(AircraftDictionary, AirborneVelocityDifferenceFromBaroAltitude) {
     // DO-260C N.4.2.4: the geometric altitude is only derived from the Difference From Baro Altitude subfield when the
@@ -1213,6 +1219,7 @@ TEST(AircraftDictionary, FilterCPRLocations) {
     EXPECT_TRUE(aircraft->CanDecodePosition());
     EXPECT_FALSE(aircraft->DecodeAirbornePosition());
 
+    EXPECT_FALSE(aircraft->HasBitFlag(ModeSAircraft::kBitFlagPositionValid));
     // Previous position is persisted.
     EXPECT_NEAR(AWBToDeg(aircraft->latitude_awb), 48.5977f, 0.0001f);
     EXPECT_NEAR(AWBToDeg(aircraft->longitude_awb), 18.70521f, 0.001f);
@@ -1567,6 +1574,21 @@ TEST(AircraftDictionary, IngestSurfacePositionMovementAndTrack) {
     EXPECT_EQ(aircraft_ptr->baro_vertical_rate_fpm, 0);
     EXPECT_EQ(aircraft_ptr->gnss_vertical_rate_fpm, 0);
     EXPECT_EQ(aircraft_ptr->speed_source, ADSBTypes::SpeedSource::kSpeedSourceGroundSpeed);
+
+    aircraft_ptr->WriteBitFlag(ModeSAircraft::kBitFlagBaroVerticalRateValid, true);
+    aircraft_ptr->WriteBitFlag(ModeSAircraft::kBitFlagGNSSVerticalRateValid, true);
+    aircraft_ptr->baro_vertical_rate_fpm = -64;
+    aircraft_ptr->gnss_vertical_rate_fpm = -128;
+    DecodedModeSPacket unavailable("8C48417538000000000000B25608");
+    ASSERT_TRUE(dictionary.IngestDecodedModeSPacket(unavailable));
+    EXPECT_FALSE(aircraft_ptr->HasBitFlag(ModeSAircraft::kBitFlagDirectionValid));
+    EXPECT_FALSE(aircraft_ptr->HasBitFlag(ModeSAircraft::kBitFlagHorizontalSpeedValid));
+    EXPECT_FALSE(aircraft_ptr->HasBitFlag(ModeSAircraft::kBitFlagBaroVerticalRateValid));
+    EXPECT_FALSE(aircraft_ptr->HasBitFlag(ModeSAircraft::kBitFlagGNSSVerticalRateValid));
+    EXPECT_NEAR(aircraft_ptr->direction_deg, 92.8f, 0.1f);
+    EXPECT_EQ(aircraft_ptr->speed_kts, 17);
+    EXPECT_EQ(aircraft_ptr->baro_vertical_rate_fpm, -64);
+    EXPECT_EQ(aircraft_ptr->gnss_vertical_rate_fpm, -128);
 }
 
 TEST(AircraftDictionary, RemoveOldestAircraftEmpty) {
@@ -2187,7 +2209,7 @@ TEST(AircraftDictionary, DistanceUnknownWithoutReceiverPosition) {
     EXPECT_NEAR(aircraft->distance_m, 84585, 30);
 }
 
-TEST(AircraftDictionary, DistanceFollowsMovesOnUpdate) {
+TEST(AircraftDictionary, DistanceRecoversWithConfirmedPosition) {
     AircraftDictionary dictionary;
     dictionary.SetReferencePosition(DegToAWB(48.0f), DegToAWB(18.0f));
     auto ingest = [&](const char* hex) {
@@ -2205,13 +2227,12 @@ TEST(AircraftDictionary, DistanceFollowsMovesOnUpdate) {
     EXPECT_NEAR(aircraft->distance_m, 36527, 15);
     EXPECT_NEAR(Bam16ToDeg(aircraft->bearing_bam16), 23.97f, 0.2f);
 
-    // Moved to 48.4 N: the distance is refreshed by the next Update(), not per position message.
     for (int i = 0; i < 2; i++) {  // A pair mixing the old and new positions doesn't count; the next ones do.
         ingest("8DBEE001589B804445F17E39A3D0");
         ingest("8DBEE001589B87BA99D79C52EE84");
     }
     EXPECT_NEAR(AWBToDeg(aircraft->latitude_awb), 48.4f, 0.001f);
-    EXPECT_NEAR(aircraft->distance_m, 36527, 15);
+    EXPECT_NEAR(aircraft->distance_m, 46897, 15);
     dictionary.Update(get_time_since_boot_ms());
     EXPECT_NEAR(aircraft->distance_m, 46897, 15);  // Geodesic: 46897 m at 18.41 deg.
     EXPECT_NEAR(Bam16ToDeg(aircraft->bearing_bam16), 18.41f, 0.2f);

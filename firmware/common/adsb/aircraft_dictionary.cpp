@@ -116,6 +116,7 @@ bool ModeSAircraft::CanDecodePosition() {
         CONSOLE_INFO("ModeSAircraft::DecodePosition",
                      "Unable to decode position without receiving an odd and even packet pair for ICAO 0x%lx.",
                      icao_address);
+        WriteBitFlag(kBitFlagPositionValid, false);
         return false;  // need both an even and an odd packet to be able to decode position
     }
     uint32_t cpr_interval_ms = MIN(last_odd_packet_.received_timestamp_ms - last_even_packet_.received_timestamp_ms,
@@ -181,9 +182,11 @@ bool ModeSAircraft::DecodePosition(bool is_airborne, uint32_t ref_lat_awb32, uin
         CONSOLE_WARNING("ModeSAircraft::DecodePosition",
                         "Can't decode position from packet pair that spans different latitude zones.");
 #endif                 // ADSB_VERBOSE_PACKET_WARNINGS
+        WriteBitFlag(kBitFlagPositionValid, false);
         return false;  // Aircraft crossed between latitude zones, can't decode from this packet pair.
     }
     if (!AWBIsLatitude(result.lat_awb)) {
+        WriteBitFlag(kBitFlagPositionValid, false);
         return false;  // Not a latitude; a corrupted CPR packet got through CRC.
     }
 
@@ -218,7 +221,7 @@ bool ModeSAircraft::DecodePosition(bool is_airborne, uint32_t ref_lat_awb32, uin
 
         // Note: Ignore position check during first position update, to allow recording aircraft position upon receiving
         // the first packet.
-        if (HasBitFlag(BitFlag::kBitFlagPositionValid) &&
+        if (last_track_update_timestamp_ms != 0 &&
             IsDistanceGreaterThan(prev_lat_awb32, prev_lon_awb32, result.lat_awb, result.lon_awb,
                                   MAX(max_distance_meters, AircraftDictionary::kPositionFilterDeadbandMeters))) {
 #ifdef ADSB_VERBOSE_PACKET_WARNINGS
@@ -231,6 +234,7 @@ bool ModeSAircraft::DecodePosition(bool is_airborne, uint32_t ref_lat_awb32, uin
             // Remember which packets produced this candidate so that they can't be used to confirm it.
             candidate_even_received_timestamp_ms_ = last_even_packet_.received_timestamp_ms;
             candidate_odd_received_timestamp_ms_ = last_odd_packet_.received_timestamp_ms;
+            WriteBitFlag(kBitFlagPositionValid, false);
             return false;  // Filter out CPR positions that are too far from the last known position.
         }
         if (candidate_even_received_timestamp_ms_ != 0 &&
@@ -421,8 +425,8 @@ bool ModeSAircraft::ApplySurfacePositionMessage(const ModeSADSBPacket& packet, u
     // ME[6-12] - Movement Subfield
     uint8_t movement = packet.GetNBitWordFromMessage(7, 5);
     speed_source = ADSBTypes::kSpeedSourceGroundSpeed;
-    baro_vertical_rate_fpm = 0;
-    gnss_vertical_rate_fpm = 0;
+    WriteBitFlag(kBitFlagBaroVerticalRateValid, false);
+    WriteBitFlag(kBitFlagGNSSVerticalRateValid, false);
     // NOTE: We record speed as an integer value in kts, to make filtering multiplications faster on units without an
     // FPU. This also means that all of our reporting protocols use integer speed values. Surface position packets
     // include speed information with fractional values. We round these values to the nearest whole kt.
@@ -487,8 +491,10 @@ bool ModeSAircraft::ApplySurfacePositionMessage(const ModeSADSBPacket& packet, u
     WriteBitFlag(kBitFlagDirectionValid, ground_direction_is_valid);
 
     // ME[14-20] - Heading / Ground Track Subfield
-    uint8_t heading_ground_track = packet.GetNBitWordFromMessage(7, 13);
-    direction_deg = (heading_ground_track * 360) / 128.0f;  // Scale to degrees.
+    if (ground_direction_is_valid) {
+        uint8_t heading_ground_track = packet.GetNBitWordFromMessage(7, 13);
+        direction_deg = (heading_ground_track * 360) / 128.0f;
+    }
 
     // ME[21] - Reserved for ADS-R
     // This bit must be 0.
@@ -514,6 +520,7 @@ bool ModeSAircraft::ApplySurfacePositionMessage(const ModeSADSBPacket& packet, u
         return true;
     }
     if (!ref_position_valid) {
+        WriteBitFlag(kBitFlagPositionValid, false);
         // No valid reference position: surface CPR would resolve against a bogus reference and silently produce a
         // wrong position. Skip the position decode (the CPR frames above are cached for when a reference appears);
         // everything else in the message has been applied, so this is not an error.
@@ -789,9 +796,13 @@ bool ModeSAircraft::ApplyAirborneVelocitiesMessage(const ModeSADSBPacket& packet
                     v_x_kts *= 4;
                     v_y_kts *= 4;
                 }
-                CalculateTrackAndSpeedFromNEVelocities(v_y_kts, v_x_kts, direction_deg, speed_kts);
                 horizontal_speed_available = true;
-                direction_available = true;
+                direction_available = v_x_kts != 0 || v_y_kts != 0;
+                if (direction_available) {
+                    CalculateTrackAndSpeedFromNEVelocities(v_y_kts, v_x_kts, direction_deg, speed_kts);
+                } else {
+                    speed_kts = 0;
+                }
             }
             break;
         }
@@ -2756,6 +2767,8 @@ bool ModeSAircraft::SetCPRLatLon(uint32_t n_lat_cpr, uint32_t n_lon_cpr, bool od
     if (n_lat_cpr > kCPRLatLonMaxCount || n_lon_cpr > kCPRLatLonMaxCount) {
         CONSOLE_ERROR("ModeSAircraft::SetCPRLatLon",
                       "Received CPR packet with out of bounds lat/lon values (%lu, %lu).", n_lat_cpr, n_lon_cpr);
+        ClearCPRPackets();
+        WriteBitFlag(kBitFlagPositionValid, false);
         return false;  // counts out of bounds, don't parse
     }
     CPRPacket& complementary_packet = odd ? last_even_packet_ : last_odd_packet_;
