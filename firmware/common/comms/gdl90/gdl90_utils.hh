@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../ownship.hh"
 #include "aircraft_dictionary.hh"
 #include "macros.hh"    // for MIN macro.
 #include "settings.hh"  // for SettingsManager::RxPosition.
@@ -8,6 +9,7 @@
 
 // GDL90 is implemented based on this spec:
 // https://www.faa.gov/sites/faa.gov/files/air_traffic/technology/adsb/archival/GDL90_Public_ICD_RevA.PDF
+// Message 0x65 follows the ForeFlight GDL90 Extended Specification.
 
 class GDL90Reporter {
    public:
@@ -131,6 +133,14 @@ class GDL90Reporter {
      */
     uint16_t WriteBufferWithGDL90Escapes(uint8_t* to_buf, uint16_t to_buf_num_bytes, const uint8_t* from_buf,
                                          uint16_t from_buf_num_bytes);
+    /**
+     * Heartbeat time stamp: UTC seconds since 0000Z, or uptime seconds wrapped the same way when UTC is unknown.
+     * @param[in] utc_valid Whether utc_unix_ms holds the current UTC.
+     * @param[in] utc_unix_ms Current UTC in milliseconds since the Unix epoch.
+     * @param[in] uptime_ms Milliseconds since boot.
+     * @retval Seconds in [0, 86400).
+     */
+    static uint32_t HeartbeatTimestamp(bool utc_valid, uint64_t utc_unix_ms, uint32_t uptime_ms);
 
     /**
      * Write a GDL90 Heartbeat message.
@@ -204,16 +214,20 @@ class GDL90Reporter {
      * Populate an ownship report from the receiver position. This is the single builder for every GDL90 emitter (feed
      * sinks and the WiFi AP broadcast) so they cannot disagree about what counts as ownship.
      *
-     * When no usable position exists, data is left as the GDL90 "no position" report (callsign and address type only,
-     * lat/lon/NIC zero) rather than sending 0,0 as a real fix.
-     * @param[out] data Target report data to fill. Callsign and address type are always written.
+     * When no usable position exists, data is left as the GDL90 "no position" report (identity only, lat/lon/NIC zero)
+     * rather than sending 0,0 as a real fix.
+     * @param[out] data Target report data to fill. Identity (address, callsign, emitter category) is always written.
      * @param[in] rx_position Receiver position to report.
      * @param[in] rx_position_available Whether rx_position currently holds a fresh position.
+     * @param[in] ownship Identity and baro data set over the console. A configured address, and fresh baro data, take
+     * precedence over what the receiver position provides.
      * @retval True if data carries a valid ownship position (also the value for the heartbeat's GPS Position Valid
      * flag), false otherwise.
      */
     static bool BuildOwnshipReportData(GDL90TargetReportData& data, const SettingsManager::RxPosition& rx_position,
-                                       bool rx_position_available);
+                                       bool rx_position_available, const Ownship::Snapshot& ownship = {});
+
+    uint16_t WriteOwnshipAHRSMessage(uint8_t* buf, uint16_t len, const Ownship::Snapshot& ownship);
 
     /**
      * Write a GDL90 Ownship Geometric Altitude message (ID 11).

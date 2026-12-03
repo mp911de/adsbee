@@ -1,6 +1,7 @@
 #include "gdl90_utils.hh"
 
 #include "comms.hh"
+#include "utc_time.hh"
 #include "unit_conversions.hh"  // CentimetersToFeetRounded
 
 // Initialize static variables.
@@ -68,9 +69,15 @@ uint16_t GDL90Reporter::WriteBufferWithGDL90Escapes(uint8_t* to_buf, uint16_t to
     return bytes_written;
 }
 
+uint32_t GDL90Reporter::HeartbeatTimestamp(bool utc_valid, uint64_t utc_unix_ms, uint32_t uptime_ms) {
+    return utc_valid ? UTCSecondsOfDay(utc_unix_ms) : uptime_ms / 1000 % kSecondsPerDay;
+}
+
 uint16_t GDL90Reporter::WriteGDL90HeartbeatMessage(uint8_t* to_buf, uint16_t to_buf_num_bytes,
                                                    uint32_t timestamp_sec_since_0000z, uint16_t adsb_message_counts,
                                                    uint16_t uat_uplink_message_counts) {
+    // The 17-bit field holds one day of seconds.
+    timestamp_sec_since_0000z %= kSecondsPerDay;
     const uint16_t kMessageBufLenBytes = 7;
     uint8_t message_buf[kMessageBufLenBytes];
     // 1: Message ID
@@ -246,12 +253,14 @@ bool GDL90Reporter::IsValidOwnshipSource(SettingsManager::RxPosition::PositionSo
            source == SettingsManager::RxPosition::kPositionSourceAircraftMatchingICAO;
 }
 
-bool GDL90Reporter::BuildOwnshipReportData(GDL90TargetReportData& data,
-                                           const SettingsManager::RxPosition& rx_position,
-                                           bool rx_position_available) {
+bool GDL90Reporter::BuildOwnshipReportData(GDL90TargetReportData& data, const SettingsManager::RxPosition& rx_position,
+                                           bool rx_position_available, const Ownship::Snapshot& ownship) {
     data = {};
-    memcpy(data.callsign, "ADSBEE  ", sizeof(data.callsign) - 1);
-    data.address_type = GDL90TargetReportData::kAddressTypeADSBWithSelfAssignedAddress;
+    memcpy(data.callsign, ownship.callsign, strnlen(ownship.callsign, sizeof(data.callsign) - 1));
+    data.emitter_category = ownship.emitter_category;
+    data.address_type = ownship.address != 0 ? GDL90TargetReportData::kAddressTypeADSBWithICAOAddress
+                                             : GDL90TargetReportData::kAddressTypeADSBWithSelfAssignedAddress;
+    data.participant_address = ownship.address;
 
     bool have_position = rx_position_available && IsValidOwnshipSource(rx_position.source);
     if (!have_position) {
@@ -261,19 +270,35 @@ bool GDL90Reporter::BuildOwnshipReportData(GDL90TargetReportData& data,
     bool from_tracked_aircraft = rx_position.source == SettingsManager::RxPosition::kPositionSourceAircraftMatchingICAO;
     data.latitude_awb = rx_position.latitude_awb;
     data.longitude_awb = rx_position.longitude_awb;
-    // The ownship report altitude is pressure altitude. A GNSS fix carries no baro data, so report it invalid
-    // (INT32_MIN encodes as 0xFFF) rather than substituting geometric altitude or a stale value.
-    data.altitude_ft = from_tracked_aircraft ? rx_position.baro_altitude_ft : INT32_MIN;
+    // The ownship report altitude is pressure altitude. A GNSS fix carries no baro data, so without a barometer report
+    // it invalid (INT32_MIN encodes as 0xFFF) rather than substituting geometric altitude or a stale value.
+    if (ownship.baro_valid) {
+        data.altitude_ft = ownship.baro_altitude_ft;
+    } else {
+        data.altitude_ft = from_tracked_aircraft ? rx_position.baro_altitude_ft : INT32_MIN;
+    }
+    if (ownship.vertical_rate_valid) {
+        data.vertical_rate_fpm = ownship.vertical_rate_fpm;
+    }
     data.speed_kts = rx_position.speed_kts;
     data.direction_deg = rx_position.heading_deg;
-    // Only carry a real ICAO address when bootstrapping off a tracked aircraft; a GNSS ownship is self-assigned.
-    data.participant_address = from_tracked_aircraft ? rx_position.icao_address : 0x0;
+    // Only carry a real ICAO address when configured or bootstrapping off a tracked aircraft; a GNSS ownship is
+    // self-assigned.
+    if (ownship.address == 0 && from_tracked_aircraft) {
+        data.participant_address = rx_position.icao_address;
+    }
     // Non-zero NIC so EFBs treat the position as valid. Conservative fixed accuracy category (<92.6 m).
     data.navigation_integrity_category = 8;
     data.navigation_accuracy_category_position = 8;
     data.SetMiscIndicator(GDL90TargetReportData::kMiscIndicatorTTIsTrueTrackAngle,
                           rx_position.speed_kts > kOwnshipAirborneSpeedKts);
     return true;
+}
+
+uint16_t GDL90Reporter::WriteOwnshipAHRSMessage(uint8_t* buf, uint16_t len, const Ownship::Snapshot& ownship) {
+    return WriteGDL90ForeFlightAHRSMessage(buf, len, ownship.roll_deg, ownship.pitch_deg, ownship.heading_deg,
+                                          ownship.heading_is_magnetic, ownship.ahrs_valid,
+                                          ownship.indicated_airspeed_kts, ownship.true_airspeed_kts);
 }
 
 uint16_t GDL90Reporter::WriteGDL90OwnshipGeometricAltitudeMessage(uint8_t* to_buf, uint16_t to_buf_num_bytes,
@@ -526,15 +551,17 @@ uint16_t GDL90Reporter::WriteGDL90ForeFlightAHRSMessage(uint8_t* to_buf, uint16_
 
     // Roll: 1/10 degree, signed, [-1800, 1800], big-endian. 0x7FFF = invalid.
     uint16_t roll_encoded =
-        angle_valid ? static_cast<uint16_t>(static_cast<int16_t>(RoundClampToRange(roll_deg * 10.0f, -1800, 1800)))
-                    : kAHRSAngleInvalid;
+        angle_valid && !IsNan(roll_deg)
+            ? static_cast<uint16_t>(static_cast<int16_t>(RoundClampToRange(roll_deg * 10.0f, -1800, 1800)))
+            : kAHRSAngleInvalid;
     message_buf[2] = (roll_encoded >> 8) & 0xFF;
     message_buf[3] = roll_encoded & 0xFF;
 
     // Pitch: 1/10 degree, signed, [-1800, 1800], big-endian. 0x7FFF = invalid.
     uint16_t pitch_encoded =
-        angle_valid ? static_cast<uint16_t>(static_cast<int16_t>(RoundClampToRange(pitch_deg * 10.0f, -1800, 1800)))
-                    : kAHRSAngleInvalid;
+        angle_valid && !IsNan(pitch_deg)
+            ? static_cast<uint16_t>(static_cast<int16_t>(RoundClampToRange(pitch_deg * 10.0f, -1800, 1800)))
+            : kAHRSAngleInvalid;
     message_buf[4] = (pitch_encoded >> 8) & 0xFF;
     message_buf[5] = pitch_encoded & 0xFF;
 
