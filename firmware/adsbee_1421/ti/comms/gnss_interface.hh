@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // Stub shadowing adsbee_1090/pico/application/peripherals/gnss/gnss_interface.hh for the 1421
 // build. The shared common/comms/comms_reporting.cpp includes this header on non-ESP32 targets
 // and reads `gnss->fix()` (UTC time valid, geoid separation) and GetAltitudeStdDevCm() when building
@@ -17,6 +19,7 @@ class GNSSReceiver {
         int32_t geoid_separation_cm = 0;
     };
 
+    bool GetUTCUnixMs(uint64_t&) const { return false; }
     const GNSSFix& fix() const { return fix_; }
     bool GetAltitudeStdDevCm(int32_t& /*std_dev_cm*/) const { return false; }
 

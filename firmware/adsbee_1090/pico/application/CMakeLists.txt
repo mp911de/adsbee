@@ -1,6 +1,8 @@
 if (ON_EMBEDDED_DEVICE)
     ## Building for target.
     add_executable(application main.cc)
+    include(${ADSBEE_COMMON_DIR}/cmake/git_commit.cmake)
+    target_include_directories(application PRIVATE ${ADSBEE_GIT_COMMIT_INCLUDE_DIR})
 
     add_subdirectory(${ADSBEE_COMMON_DIR} ${CMAKE_BINARY_DIR}/application/adsbee_common)
 
@@ -88,7 +90,8 @@ if (ON_EMBEDDED_DEVICE)
     target_sources(application PRIVATE ${CMAKE_CURRENT_LIST_DIR}/peripherals/esp32/bin/binaries.c)
 
     ## Embed TI CC1312 binary into the app.
-    configure_file(${CMAKE_SOURCE_DIR}/../ti/sub_ghz_radio/build/sub_ghz_radio.bin
+    include("${CMAKE_SOURCE_DIR}/profiles/verify_ti_firmware.cmake")
+    configure_file(${CMAKE_SOURCE_DIR}/../ti/sub_ghz_radio/${ADSBEE_TI_BUILD_DIR}/sub_ghz_radio.bin
         ${CMAKE_CURRENT_LIST_DIR}/peripherals/cc1312/bin/sub_ghz_radio.bin
         COPYONLY
     )

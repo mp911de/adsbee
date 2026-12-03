@@ -1,5 +1,4 @@
-// Tests for the settings GUI engine in settings.js against a scripted AT transport. These are run
-// locally when changing settings.js; CI only runs settings_drift.test.js.
+// Tests for the settings GUI engine in settings.js against a scripted AT transport. Runs in CI (web_ui_test job).
 // Run: node --test firmware/adsbee_1090/esp/main/server/web/test/settings.test.js
 'use strict';
 const test = require('node:test');
@@ -46,7 +45,7 @@ const { SettingsEngine, SETTINGS_SCHEMA_1090, parseIPv6 } = require('../settings
 // IPv4 mode and five addresses, then IPv6 mode, addr/prefix and three addresses; and BLE_OUTPUT (0.10.0-rc2).
 const DUMP = 'SETTINGS={"ASTERIX_SAC_SIC":[0,0],"AUTO_UPDATE":[0],"BAUD_RATE":[115207,9600],"BIAS_TEE_ENABLE":[0,0],"BLE_OUTPUT":["OFF","OFF"],"ETHERNET":[1],"ETHERNET_IP":["STATIC","192.168.1.50","255.255.255.0","192.168.1.1","1.1.1.1","",' +
     '"STATIC","2001:db8:1::50/64","fe80::1","2001:4860:4860::8888",""],"ESP32_ENABLE":[1],' +
-    '"FEED_ENABLE":[1],"FILTER_ALTITUDE_FT":["OFF",0,10000],"FILTER_DISTANCE_NM":[0,100.0],"SWARM":[0,"https://adsbee.aero",""],"GNSS":[0,"NONE",0],"HOSTNAME":["test-bee"],"IP_MODE":["DUAL"],"LED_ENABLE":[1],"LOG_LEVEL":["WARNINGS"],' +
+    '"FEED_ENABLE":[1],"FILTER_ALTITUDE_FT":["OFF",0,10000],"FILTER_DISTANCE_NM":[0,100.0],"SWARM":[0,"https://adsbee.aero",""],"GNSS":[0,"NONE",0,0,"UNKNOWN"],"HOSTNAME":["test-bee"],"IP_MODE":["DUAL"],"LED_ENABLE":[1],"LOG_LEVEL":["WARNINGS"],' +
     '"MAVLINK_ID":[1,156],"NTP_SERVER":["pool.ntp.org"],"PROTOCOL_OUT":["NONE","NONE","NONE"],"REMOTE_ID":[0,7,"0x00"],' +
     '"REMOTE_ID_TX":[0,7,"",1,2,"","0x0000"],"RX_ENABLE":[1,1],' +
     '"RX_POSITION":["LOWEST","OK",37.000000,-122.000000,-50,125,317.7,74,"000000"],"SUBG_ENABLE":["1"],' +

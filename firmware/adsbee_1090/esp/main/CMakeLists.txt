@@ -5,6 +5,7 @@ idf_component_register(
     SRC_DIRS
         "."
         "${MODULES_DIR}/opendroneid-core-c/libopendroneid"  # Broadcast Remote ID decoder (opendroneid.c).
+        "${COMMON_DIR}/flarm"
         "${COMMON_DIR}/adsb"
         "${COMMON_DIR}/auto_update"
         "${COMMON_DIR}/swarm"
@@ -41,6 +42,7 @@ idf_component_register(
         "."
         "${COMMON_DIR}"
         "${MODULES_DIR}/opendroneid-core-c/libopendroneid"  # opendroneid.h for Remote ID decode.
+        "${COMMON_DIR}/flarm"
         "${COMMON_DIR}/adsb"
         "${COMMON_DIR}/auto_update"
         "${COMMON_DIR}/swarm"
@@ -76,6 +78,11 @@ idf_component_register(
     EMBED_FILES
         "server/web/favicon.png"
 )
+
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/${COMMON_DIR}/cmake/git_commit.cmake)
+    target_include_directories(${COMPONENT_LIB} PRIVATE ${ADSBEE_GIT_COMMIT_INCLUDE_DIR})
+endif()
 
 # The other web files are embedded gzipped and sent that way. index.html carries style.css and its scripts inline
 # (pack_web.py); the weather scripts stay separate because the page only loads them when weather is switched on.

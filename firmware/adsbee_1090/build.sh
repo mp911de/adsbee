@@ -11,6 +11,7 @@ set -e
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$script_dir"
+source pico/profiles/profile.sh
 
 # find_rpi_drive / list_serial_nodes / wait_for_rpi_drive / copy_uf2_and_confirm.
 source ../scripts/uf2_flash_lib.sh
@@ -56,26 +57,36 @@ check_esp_idf_version() {
     fi
 }
 
+# The containers mount the sources without .git, so the commit is read on the host. See common/cmake/git_commit.cmake.
+host_git_commit() {
+    local commit
+    commit=$(git rev-parse --short HEAD 2>/dev/null) || return 0
+    [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] && commit="$commit-dirty"
+    echo "$commit"
+}
+
 build_esp() {
     check_esp_idf_version
     # The container mounts esp/ without .git, so ESP-IDF cannot run git describe for the app version
     # (esp_app_desc_t::version). Use the same describe arguments ESP-IDF uses, from the host.
     local project_ver
     project_ver=$(git describe --always --tags --dirty 2>/dev/null || echo 1)
+    local git_commit
+    git_commit=$(host_git_commit)
     if [ "$debug" = true ]; then
         echo "=== Building ESP32-S3 firmware (Debug) ==="
         # sdkconfig_debug is auto-generated on first run by layering sdkconfig.debug on top of sdkconfig.
         # Delete esp/sdkconfig_debug to force regeneration (e.g. after base sdkconfig changes).
         docker compose run --rm esp-idf bash -c "
             cd /firmware/adsbee_1090/esp &&
-            idf.py -B build/Debug -D PROJECT_VER=\"$project_ver\" -D CMAKE_BUILD_TYPE=Debug -D SDKCONFIG=\"\$(pwd)/sdkconfig_debug\" -D \"SDKCONFIG_DEFAULTS=\$(pwd)/sdkconfig;\$(pwd)/sdkconfig.debug\" build
+            idf.py -B build/Debug -D PROJECT_VER=\"$project_ver\" -D ADSBEE_GIT_COMMIT=\"$git_commit\" -D CMAKE_BUILD_TYPE=Debug -D SDKCONFIG=\"\$(pwd)/sdkconfig_debug\" -D \"SDKCONFIG_DEFAULTS=\$(pwd)/sdkconfig;\$(pwd)/sdkconfig.debug\" build
         "
         echo "=== ESP32-S3 build complete (Debug): esp/build/Debug/adsbee_esp.bin ==="
     else
         echo "=== Building ESP32-S3 firmware ==="
         docker compose run --rm esp-idf bash -c "
             cd /firmware/adsbee_1090/esp &&
-            idf.py -B build/Release -D PROJECT_VER=\"$project_ver\" build
+            idf.py -B build/Release -D PROJECT_VER=\"$project_ver\" -D ADSBEE_GIT_COMMIT=\"$git_commit\" build
         "
         echo "=== ESP32-S3 build complete: esp/build/Release/adsbee_esp.bin ==="
     fi
@@ -83,47 +94,53 @@ build_esp() {
 
 build_ti() {
     local build_type=$( [ "$debug" = true ] && echo "Debug" || echo "Release" )
-    echo "=== Building TI CC1312 firmware ($build_type) ==="
-    docker compose run --rm ti-lpf2 bash -c "
+    local ti_build_dir="$(profile_ti_build_dir "$build_type")"
+    echo "=== Building TI CC1312 firmware ($build_type, $ADSBEE_PROFILE) ==="
+    docker compose run --rm -e ADSBEE_PROFILE ti-lpf2 bash -c "
         cd /firmware/adsbee_1090/ti/sub_ghz_radio &&
-        mkdir -p build && cd build &&
-        cmake -DCMAKE_BUILD_TYPE=$build_type \
+        cmake -S . -B $ti_build_dir -DCMAKE_BUILD_TYPE=$build_type \
               -DCMAKE_C_COMPILER=/usr/bin/arm-none-eabi-gcc \
-              -DCMAKE_CXX_COMPILER=/usr/bin/arm-none-eabi-g++ .. &&
+              -DCMAKE_CXX_COMPILER=/usr/bin/arm-none-eabi-g++ &&
+        cd $ti_build_dir &&
         cmake --build . --config $build_type --target all -j $jobs
     "
-    echo "=== TI CC1312 build complete: ti/sub_ghz_radio/build/sub_ghz_radio.bin ==="
+    echo "=== TI CC1312 build complete: ti/sub_ghz_radio/$ti_build_dir/sub_ghz_radio.bin ==="
 }
 
 build_pico() {
     local build_type=$( [ "$debug" = true ] && echo "Debug" || echo "Release" )
-    echo "=== Building RP2040 Pico firmware ($build_type) ==="
+    local build_variant="$(profile_build_variant "$build_type")"
+    echo "=== Building RP2040 Pico firmware ($build_variant) ==="
     # Check that ESP32 and TI firmware exist.
     local esp_build_dir=$( [ "$debug" = true ] && echo "esp/build/Debug" || echo "esp/build/Release" )
     if [ ! -f $esp_build_dir/adsbee_esp.bin ]; then
         echo "ERROR: $esp_build_dir/adsbee_esp.bin not found. Run ESP32 build first."
         exit 1
     fi
-    if [ ! -f ti/sub_ghz_radio/build/sub_ghz_radio.bin ]; then
-        echo "ERROR: ti/sub_ghz_radio/build/sub_ghz_radio.bin not found. Run TI build first."
+    local ti_build_dir="$(profile_ti_build_dir "$build_type")"
+    if [ ! -f "ti/sub_ghz_radio/$ti_build_dir/sub_ghz_radio.bin" ]; then
+        echo "ERROR: ti/sub_ghz_radio/$ti_build_dir/sub_ghz_radio.bin not found. Run TI build first."
         exit 1
     fi
-    docker compose run --rm pico-docker bash -c "
+    local git_commit
+    git_commit=$(host_git_commit)
+    docker compose run --rm -e ADSBEE_PROFILE pico-docker bash -c "
         cd /firmware/adsbee_1090/pico &&
-        mkdir -p build/$build_type && cd build/$build_type &&
-        cmake -DCMAKE_BUILD_TYPE=$build_type \
+        mkdir -p build/$build_variant && cd build/$build_variant &&
+        cmake -DCMAKE_BUILD_TYPE=$build_type -DADSBEE_GIT_COMMIT=\"$git_commit\" \
               -DCMAKE_C_COMPILER=/usr/bin/arm-none-eabi-gcc \
               -DCMAKE_CXX_COMPILER=/usr/bin/arm-none-eabi-g++ ../.. &&
         cmake --build . --config $build_type --target all -j $jobs
     "
     echo "=== RP2040 Pico build complete ==="
-    echo "  Firmware: pico/build/$build_type/application/combined.uf2"
-    echo "  OTA:      pico/build/$build_type/application/adsbee_1090.ota"
-    echo "  Release copies: pico/build/$build_type/application/adsbee_1090-<version>.{uf2,ota}"
+    echo "  Firmware: pico/build/$build_variant/application/combined.uf2"
+    echo "  OTA:      pico/build/$build_variant/application/adsbee_1090.ota"
+    echo "  Release copies: pico/build/$build_variant/application/adsbee_1090-<version>.{uf2,ota}"
 }
 
 build_test() {
     local filter="${1:-}"
+    local build_variant="$(profile_build_variant Test)"
     local ctest_filter_opt=""
     if [ -n "$filter" ]; then
         ctest_filter_opt="-R $filter"
@@ -131,13 +148,13 @@ build_test() {
     else
         echo "=== Building and running host tests ==="
     fi
-    docker compose run --rm pico-docker bash -c "
+    docker compose run --rm -e ADSBEE_PROFILE pico-docker bash -c "
         cd /firmware/modules/googletest &&
         mkdir -p build && cd build &&
         cmake -DBUILD_SHARED_LIBS=ON .. &&
         make -j $jobs &&
         cd /firmware/adsbee_1090/pico &&
-        mkdir -p build/Test && cd build/Test &&
+        mkdir -p build/$build_variant && cd build/$build_variant &&
         cmake -DCMAKE_BUILD_TYPE=Test \
               -DCMAKE_C_COMPILER=/usr/bin/gcc \
               -DCMAKE_CXX_COMPILER=/usr/bin/g++ ../.. &&
@@ -296,7 +313,7 @@ find_1090_nodes() {
 # staleness check ask for it rather than each spelling out the Debug/Release branch.
 pico_uf2_path() {
     local build_type=$( [ "$debug" = true ] && echo "Debug" || echo "Release" )
-    echo "pico/build/${build_type}/application/combined.uf2"
+    echo "pico/build/$(profile_build_variant "$build_type")/application/combined.uf2"
 }
 
 flash_1090() {
@@ -560,7 +577,7 @@ case "$target" in
         # Flash-only: warn if the image no longer matches the tree, then push it anyway. Scoped to
         # the source trees -- ti/setup holds a ~2 GB vendored SDK and must never be scanned.
         warn_if_artifact_stale "$(pico_uf2_path)" "./build.sh build_and_flash" \
-            ../common ../modules pico/application esp/main ti/sub_ghz_radio
+            ../common ../modules pico/application pico/profiles esp/main ti/sub_ghz_radio
         flash_1090 "$flash_port"
         ;;
     clean)
@@ -573,7 +590,7 @@ case "$target" in
         build_pico
         echo ""
         echo "=== Full build complete! ==="
-        echo "  Output: firmware/pico/build/$build_type/application/combined.uf2"
+        echo "  Output: $(pico_uf2_path)"
         ;;
     *)
         echo "Usage: $0 [-d] [esp|ti|pico|test|build_and_flash|flash|clean|all]"

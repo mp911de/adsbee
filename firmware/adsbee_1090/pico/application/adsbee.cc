@@ -538,6 +538,9 @@ void ADSBee::ApplyPPSPin() {
     }
     // A demod pin can't be the PPS pin: its interrupt starts a capture.
     if (pin < NUM_BANK0_GPIOS && demod_pin_to_sm_index_[pin] == kNoDemodStateMachine) {
+        gpio_init(pin);
+        gpio_set_dir(pin, GPIO_IN);
+        gpio_pull_down(pin);
         pps_pin_ = pin;
         // The demod pins already set this core's GPIO callback (on_demod_pin_change()) and enabled the bank interrupt.
         gpio_set_irq_enabled(pin, GPIO_IRQ_EDGE_RISE, true);
@@ -1065,6 +1068,15 @@ void ADSBee::PruneAircraftDictionary() {
             // Send fresh aircraft dictionary stats to ESPS32.
             esp32.Write(ObjectDictionary::kAddrAircraftDictionaryMetrics, aircraft_dictionary.metrics,
                         true);  // require ACK.
+#if ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+            // Skip until ESP32 comes up.
+            if (!esp32.IsLinkDown()) {
+                static FlarmSnapshot snapshot;
+                flarm_traffic.SetAddressReservations(aircraft_dictionary, get_time_since_boot_ms());
+                flarm_traffic.MakeSnapshot(snapshot, get_time_since_boot_ms());
+                esp32.Write(ObjectDictionary::kAddrFlarmTargets, snapshot, true);
+            }
+#endif
         }
         UpdateTLLearning(aircraft_dictionary.metrics.valid_squitter_frames +
                          aircraft_dictionary.metrics.valid_extended_squitter_frames);

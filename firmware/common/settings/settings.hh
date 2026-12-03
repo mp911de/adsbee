@@ -50,6 +50,7 @@ class SettingsManager {
         kGDL90NoUATUplink,  // Appended (not next to kGDL90): values are flash-persisted, don't renumber.
         kAircraftJSONUATUplink,  // Aircraft JSON plus one line per UAT ground uplink.
         kASTERIX,                // EUROCONTROL ASTERIX CAT021 target reports and CAT023 status.
+        kAirgrep,                // CSBee plus GNSS diagnostic telemetry.
         kNumProtocols
     };
     static constexpr uint16_t kReportingProtocolStrMaxLen = 30;
@@ -107,6 +108,15 @@ class SettingsManager {
         kGNSSReceiverNone = 0,
         kGNSSReceiverGeneric,
         kGNSSReceiverUBXMIA,
+    };
+
+    // Antenna mode: what the user declared about the GNSS antenna. Supervised adds the M10 antenna supervisor.
+    enum GNSSAntennaMode : uint8_t {
+        kGNSSAntennaUnknown = 0,
+        kGNSSAntennaPassive,
+        kGNSSAntennaActive,
+        kGNSSAntennaActiveSupervised,
+        kNumGNSSAntennaModes
     };
 
     // IP versions used on the Ethernet and WiFi station interfaces. The WiFi access point is always IPv4.
@@ -340,6 +350,8 @@ class SettingsManager {
         bool gnss_enabled = false;
         GNSSReceiverType gnss_receiver_type = kGNSSReceiverNone;
         bool gnss_notify = false;
+        bool gnss_diagnostics = false;
+        GNSSAntennaMode gnss_antenna = kGNSSAntennaUnknown;
 
         // CommunicationsManager settings
         LogLevel log_level = LogLevel::kWarnings;
@@ -546,7 +558,7 @@ class SettingsManager {
     // serial interfaces on the Pico, IP feeds on the ESP32. Per-protocol sink arrays are sized with this.
     static constexpr uint16_t kMaxNumReportSinks = Settings::kMaxNumFeeds > SerialInterface::kNumSerialInterfaces
                                                        ? Settings::kMaxNumFeeds
-                                                       : SerialInterface::kNumSerialInterfaces;
+                                                       : static_cast<uint16_t>(SerialInterface::kNumSerialInterfaces);
 
     // This struct contains device information that should persist across firmware upgrades.
     struct DeviceInfo {
@@ -899,6 +911,12 @@ class SettingsManager {
         }
     }
 
+    static constexpr const char* kGNSSAntennaModeStrs[kNumGNSSAntennaModes] = {"UNKNOWN", "PASSIVE", "ACTIVE",
+                                                                                "ACTIVE_SUPERVISED"};
+    static inline const char* GNSSAntennaModeToStr(GNSSAntennaMode mode) {
+        return mode < kNumGNSSAntennaModes ? kGNSSAntennaModeStrs[mode] : kGNSSAntennaModeStrs[kGNSSAntennaUnknown];
+    }
+
     /**
      * Used to retrieve device information, either directly from EEPROM or via interprocessor SPI bus.
      * @param[in] device_info DeviceInfo struct to set.
@@ -1023,7 +1041,9 @@ static_assert(offsetof(SettingsManager::Settings, core_network_settings) == 4, "
 static_assert(offsetof(SettingsManager::Settings, led_enabled) == 260, "Settings layout changed. See above.");
 static_assert(offsetof(SettingsManager::Settings, feeds_enabled) == 261, "Settings layout changed. See above.");
 static_assert(offsetof(SettingsManager::Settings, gnss_notify) == 264, "Settings layout changed. See above.");
-static_assert(offsetof(SettingsManager::Settings, log_level) == 266, "Settings layout changed. See above.");
+static_assert(offsetof(SettingsManager::Settings, gnss_diagnostics) == 265, "Settings layout changed. See above.");
+static_assert(offsetof(SettingsManager::Settings, gnss_antenna) == 266, "Settings layout changed. See above.");
+static_assert(offsetof(SettingsManager::Settings, log_level) == 268, "Settings layout changed. See above.");
 static_assert(offsetof(SettingsManager::Settings, baud_rates) == 276, "Settings layout changed. See above.");
 static_assert(offsetof(SettingsManager::Settings, subg_mode) == 291, "Settings layout changed. See above.");
 static_assert(offsetof(SettingsManager::Settings, remote_id_tx_enabled) == 294, "Settings layout changed. See above.");

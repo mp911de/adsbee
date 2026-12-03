@@ -89,7 +89,12 @@ bool ParseHundredths(const char* field, int32_t& out_hundredths) {
     return true;
 }
 
-bool ParseUTCTime(const char* field, NMEAParser::GNSSFix& fix) {
+struct UTCTimeOfDay {
+    uint8_t hour, minute, second;
+    uint16_t millisecond;
+};
+
+bool ParseUTCTime(const char* field, UTCTimeOfDay& time) {
     if (field == nullptr || strlen(field) < 6) return false;
     for (uint8_t i = 0; i < 6; i++) {
         if (field[i] < '0' || field[i] > '9') return false;
@@ -101,23 +106,20 @@ bool ParseUTCTime(const char* field, NMEAParser::GNSSFix& fix) {
     if (hour > 23 || minute > 59 || second > 60) return false;
 
     uint16_t millisecond = 0;
+    if (field[6] != '\0' && field[6] != '.') return false;
     if (field[6] == '.') {
+        if (field[7] == '\0') return false;
         uint16_t scale = 100;
-        for (uint8_t i = 7; field[i] != '\0' && scale > 0; i++, scale /= 10) {
-            if (field[i] < '0' || field[i] > '9') break;
+        for (uint16_t i = 7; field[i] != '\0'; i++, scale /= 10) {
+            if (field[i] < '0' || field[i] > '9') return false;
             millisecond += static_cast<uint16_t>(field[i] - '0') * scale;
         }
     }
 
-    fix.utc_hour = hour;
-    fix.utc_minute = minute;
-    fix.utc_second = second;
-    fix.utc_millisecond = millisecond;
-    fix.utc_time_valid = true;
+    time = {hour, minute, second, millisecond};
     return true;
 }
 
-// Parse an RMC date (ddmmyy) into days since 1970-01-01. From PR #451 (Mark Paluch).
 bool ParseUTCDate(const char* field, uint32_t& days_since_epoch) {
     if (strlen(field) != 6) return false;
     for (uint8_t i = 0; i < 6; i++) {
@@ -130,9 +132,8 @@ bool ParseUTCDate(const char* field, uint32_t& days_since_epoch) {
     year += year >= 80 ? 1900 : 2000;
     auto leap_year = [](uint16_t y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); };
     static constexpr uint8_t month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (month < 1 || month > 12 || day < 1 || day > month_days[month - 1] + (month == 2 && leap_year(year))) {
-        return false;
-    }
+    if (month < 1 || month > 12 || day < 1 ||
+        day > month_days[month - 1] + (month == 2 && leap_year(year))) return false;
     days_since_epoch = 0;
     for (uint16_t y = 1970; y < year; y++) days_since_epoch += leap_year(y) ? 366 : 365;
     for (uint8_t m = 1; m < month; m++) days_since_epoch += month_days[m - 1] + (m == 2 && leap_year(year));
@@ -140,7 +141,15 @@ bool ParseUTCDate(const char* field, uint32_t& days_since_epoch) {
     return true;
 }
 
+
 }  // namespace
+
+bool NMEAParser::GetUTCUnixMs(uint32_t now_ms, uint64_t& utc_unix_ms) const {
+    uint32_t age_ms = now_ms - utc_update_timestamp_ms_;
+    if (!utc_valid_ || age_ms >= kUTCStaleTimeoutMs) return false;
+    utc_unix_ms = utc_unix_ms_ + age_ms;
+    return true;
+}
 
 NMEAParser::SentenceType NMEAParser::IngestByte(char c) {
     if (c == '$') {
@@ -243,7 +252,7 @@ NMEAParser::SentenceType NMEAParser::ParseGGA(const char* const* fields, uint8_t
     uint8_t fix_quality = static_cast<uint8_t>(atoi(fields[6]));
     fix_.fix_quality = fix_quality;
     fix_.num_satellites = static_cast<uint8_t>(atoi(fields[7]));
-    ParseUTCTime(fields[1], fix_);
+    fix_.hdop = fields[8][0] != '\0' ? strtof(fields[8], nullptr) : -1.0f;
 
     if (fields[9][0] != '\0') {
         float altitude_m = strtof(fields[9], nullptr);
@@ -270,17 +279,24 @@ NMEAParser::SentenceType NMEAParser::ParseGGA(const char* const* fields, uint8_t
 NMEAParser::SentenceType NMEAParser::ParseRMC(const char* const* fields, uint8_t num_fields) {
     rmc_time_valid_ = false;
     rmc_leap_second_ = false;
-    if (num_fields < 10) return kSentenceMalformed;
+    if (num_fields < 10) {
+        utc_valid_ = false;
+        return kSentenceMalformed;
+    }
 
-    bool status_valid = (fields[2][0] == 'A');
-    bool time_valid = ParseUTCTime(fields[1], fix_) && status_valid;
-    uint32_t days_since_epoch = 0;
-    rmc_leap_second_ = time_valid && fix_.utc_second == 60;
-    rmc_time_valid_ = time_valid && fix_.utc_second < 60 && fix_.utc_millisecond == 0 &&
-                      ParseUTCDate(fields[9], days_since_epoch);
-    if (rmc_time_valid_) {
-        rmc_unix_seconds_ = static_cast<uint64_t>(days_since_epoch) * 86400 + fix_.utc_hour * 3600 +
-                            fix_.utc_minute * 60 + fix_.utc_second;
+    bool status_valid = strcmp(fields[2], "A") == 0;
+    bool status_known = status_valid || strcmp(fields[2], "V") == 0;
+    UTCTimeOfDay time;
+    bool time_valid = ParseUTCTime(fields[1], time);
+    uint32_t days_since_epoch;
+    // POSIX time cannot represent a leap second. Wait for the next ordinary RMC sample.
+    utc_valid_ = status_known && time_valid && time.second < 60 && ParseUTCDate(fields[9], days_since_epoch);
+    rmc_leap_second_ = status_valid && time_valid && time.second == 60;
+    rmc_time_valid_ = status_valid && utc_valid_ && time.millisecond == 0;
+    if (utc_valid_) {
+        utc_unix_ms_ = (static_cast<uint64_t>(days_since_epoch) * 86400 + time.hour * 3600 + time.minute * 60 +
+                        time.second) * 1000 + time.millisecond;
+        utc_update_timestamp_ms_ = timestamp_ms_;
     }
 
     if (fields[7][0] != '\0') {

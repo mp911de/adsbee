@@ -1,11 +1,13 @@
 #pragma once
 
 #include "aircraft_dictionary_config.hh"
-#include "at_console_guard.hh"
+#include "at_console_input.hh"
+#include "pico/util/queue.h"
 #include "composite_array.hh"
 #include "cpp_at.hh"
 #include "data_structures.hh"  // For PFBQueue.
 #include "hardware/uart.h"
+#include "log_category_filter.hh"
 #include "mode_s_packet.hh"
 #include "settings.hh"
 #include "uat_packet.hh"
@@ -117,6 +119,14 @@ class CommsManager {
     CPP_AT_CALLBACK(ATRemoteIDTxCallback);
     CPP_AT_CALLBACK(ATGNSSCallback);
     CPP_AT_CALLBACK(ATGNSSFixCallback);
+    CPP_AT_CALLBACK(ATGNSSStatusCallback);
+    CPP_AT_CALLBACK(ATGNSSDiagCallback);
+    CPP_AT_CALLBACK(ATOwnshipCallback);
+    CPP_AT_CALLBACK(ATOwnshipBaroCallback);
+    CPP_AT_CALLBACK(ATOwnshipAHRSCallback);
+#ifdef AIRGREP
+    CPP_AT_CALLBACK(ATTimePingCallback);
+#endif
     CPP_AT_CALLBACK(ATHostnameCallback);
     CPP_AT_CALLBACK(ATIPModeCallback);
     CPP_AT_CALLBACK(ATEthernetIPCallback);
@@ -125,6 +135,7 @@ class CommsManager {
     CPP_AT_CALLBACK(ATLEDEnableCallback);
     CPP_AT_CALLBACK(ATOTACallback);
     CPP_AT_HELP_CALLBACK(ATOTAHelpCallback);
+    CPP_AT_CALLBACK(ATLogCategoryCallback);
     CPP_AT_CALLBACK(ATLogLevelCallback);
     CPP_AT_CALLBACK(ATASTERIXSACSICCallback);
     CPP_AT_CALLBACK(ATMAVLINKIDCallback);
@@ -151,7 +162,7 @@ class CommsManager {
     CPP_AT_CALLBACK(ATBootloader);
 
     /**
-     * Read characters from stdio and the network console into a buffer. Stops when max_len chars
+     * Read payload bytes from the console that issued the command. Stops when max_len chars
      * have been read, when a newline is received (if terminate_on_newline is true), or when
      * timeout_ms elapses.
      * @param buf Buffer to write into. Not null-terminated by this function.
@@ -161,6 +172,14 @@ class CommsManager {
      * @return Number of characters read, or -1 on timeout.
      */
     int32_t ATReadConsole(char* buf, uint16_t max_len, uint32_t timeout_ms, bool terminate_on_newline = false);
+
+    void HandleCommsUARTIRQ();
+    void UpdateGNSSDiagnostics();
+    // Pushes one #GNSS frame per second to every AIRGREP output. Compiled only in the airgrep profile.
+    void UpdateGNSSReport();
+    SettingsManager::SerialInterface ATReplyInterface() const {
+        return at_source_ == ATSource::kUART ? SettingsManager::kCommsUART : SettingsManager::kConsole;
+    }
 
     int console_printf(const char* format, ...);
     int console_level_printf(SettingsManager::LogLevel level, const char* format, ...);
@@ -217,7 +236,11 @@ class CommsManager {
                 // Program the hardware, but persist the requested baudrate (not the
                 // hardware-rounded value uart_set_baudrate() returns) so settings round-trip
                 // exactly.
-                uart_set_baudrate(config_.comms_uart_handle, baudrate);
+                if (at_command_active_ && at_source_ == ATSource::kUART) {
+                    pending_comms_baud_ = baudrate;
+                } else {
+                    uart_set_baudrate(config_.comms_uart_handle, baudrate);
+                }
                 settings_manager.settings.baud_rates[SettingsManager::SerialInterface::kCommsUART] = baudrate;
                 return true;
                 break;
@@ -316,6 +339,16 @@ class CommsManager {
    private:
     // AT Functions
     bool UpdateAT();
+    enum class ATSource { kUSB, kNetwork, kUART };
+    void ParseAT(ATSource source, std::string_view line);
+    ATConsoleInput<kATCommandBufMaxLen>& ATInput();
+    bool ReadATByte(char& c, bool& error);
+    ATSource at_source_ = ATSource::kUSB;
+    bool at_command_active_ = false;
+    LogCategoryFilter log_categories_;
+    uint32_t pending_comms_baud_ = 0;
+    queue_t comms_uart_rx_queue_;
+    bool comms_uart_rx_overflow_ = false;
 
     // Outgoing bytes of one UART. Written on core 0 only, read by the TX interrupt (also on core 0).
     struct UARTTx {
@@ -334,11 +367,10 @@ class CommsManager {
 
     // Console Settings
     CppAT at_parser_;
-    // Keeps binary AT+OTA=WRITE payloads away from the AT parser (see at_console_guard.hh).
-    ATConsoleGuard at_console_guard_;
-    ATLineAssembler<kATCommandBufMaxLen> stdio_at_line_ = ATLineAssembler<kATCommandBufMaxLen>(at_console_guard_);
-    ATLineAssembler<kATCommandBufMaxLen> network_at_line_ = ATLineAssembler<kATCommandBufMaxLen>(at_console_guard_);
-    alignas(4) uint8_t ota_write_buf_[kOTAWriteMaxLenBytes];  // AT+OTA=WRITE payload.
+    alignas(4) uint8_t ota_write_buf_[kOTAWriteMaxLenBytes];
+    ATConsoleInput<kATCommandBufMaxLen> stdio_at_input_;
+    ATConsoleInput<kATCommandBufMaxLen> network_at_input_;
+    ATConsoleInput<kATCommandBufMaxLen> uart_at_input_;
 
     // Queues for incoming / outgoing network console characters.
     char esp32_console_rx_queue_buffer_[kNetworkConsoleBufMaxLen];
@@ -366,6 +398,8 @@ class CommsManager {
     // Single shared timer for all locally-decoded dictionary report protocols (CSBee, MAVLINK, GDL90).
     // All protocols share a UID snapshot and therefore share a reporting interval.
     uint32_t last_locally_decoded_report_timestamp_ms_ = 0;
+    static constexpr uint32_t kGNSSReportIntervalMs = 1000;
+    uint32_t last_gnss_report_timestamp_ms_ = 0;
 
     // Shared UID snapshot for all periodic dictionary reporting protocols.
     // One array avoids duplicating 800 bytes per protocol. UpdateReporting populates it once

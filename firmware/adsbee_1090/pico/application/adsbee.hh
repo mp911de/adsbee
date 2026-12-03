@@ -1,5 +1,6 @@
 #ifndef _ADS_BEE_HH_
 #define _ADS_BEE_HH_
+#include "flarm_traffic.hh"
 
 #include "aircraft_dictionary.hh"
 #include "bsp.hh"
@@ -287,6 +288,8 @@ class ADSBee {
         if (pps_pin_requested_ != pps_pin_request_applied_) ApplyPPSPin();
     }
 
+    uint32_t PPSCount() const { return pps_num_edges_; }
+
     /**
      * Last two PPS edges, stamped on the MLAT counter (the edge itself: the capture delay is taken off). Core 0.
      * @retval Number of edges stamped so far (0: latest and previous are not set).
@@ -510,6 +513,9 @@ class ADSBee {
         {.buf_len_num_elements = kRawRemoteIDPacketQueueDepth, .buffer = raw_remote_id_packet_queue_buffer_});
 
     AircraftDictionary aircraft_dictionary;
+#if ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+    FlarmTraffic flarm_traffic;
+#endif
     CC1312 subg_radio_ll = CC1312({});
     SyncPulseService sync_pulse_service;  // Gated by subg_radio_ll (SYNC is the CC1312 bootloader backdoor).
     SPICoprocessor subg_radio = SPICoprocessor({.interface = subg_radio_ll, .tag_str = "CC1312"});

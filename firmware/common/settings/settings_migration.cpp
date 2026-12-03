@@ -357,6 +357,21 @@ void SettingsMigrator::MigrateV20ToV21(const settings_v20::Settings& in, Setting
     new (&out) SettingsManager::Settings();  // In place: a temporary would take another struct of stack.
     memcpy(static_cast<void*>(&out), &in, sizeof(in));
     out.settings_version = kSettingsVersion;
+    bool released_layout = in.log_level <= SettingsManager::kInfo;
+    for (uint16_t protocol : in.reporting_protocols) released_layout &= protocol <= SettingsManager::kASTERIX;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&in);
+    bool flarm_layout = bytes[offsetof(SettingsManager::Settings, gnss_diagnostics)] <= 1 &&
+                        out.gnss_antenna <= SettingsManager::kGNSSAntennaActiveSupervised &&
+                        out.log_level <= SettingsManager::kInfo;
+    for (auto protocol : out.reporting_protocols) flarm_layout &= protocol <= SettingsManager::kAirgrep;
+    if (released_layout || !flarm_layout) {
+        out.gnss_diagnostics = false;
+        out.gnss_antenna = SettingsManager::kGNSSAntennaUnknown;
+        out.log_level = static_cast<SettingsManager::LogLevel>(in.log_level);
+        for (uint16_t i = 0; i < SettingsManager::kNumSerialInterfaces; ++i) {
+            out.reporting_protocols[i] = static_cast<SettingsManager::ReportingProtocol>(in.reporting_protocols[i]);
+        }
+    }
     out.ble_output_mode = SettingsManager::kBLEOutputOff;
     out.rx_position.latitude_awb = FloatDegToAWB(in.rx_position.latitude_deg);
     out.rx_position.longitude_awb = FloatDegToAWB(in.rx_position.longitude_deg);

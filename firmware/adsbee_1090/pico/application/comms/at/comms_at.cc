@@ -32,6 +32,9 @@
 #include "static_ip_config.hh"
 #include "spi_coprocessor.hh"  // For init / de-init before and after flashing ESP32.
 #include "gnss_interface.hh"   // For parking/restoring the GNSS UART around ESP32 flashing.
+#include "airgrep_gnss_frame.hh"
+#include "ownship.hh"
+#include "utc_time.hh"
 
 #ifdef HARDWARE_UNIT_TESTS
 #include "hardware_unit_tests.hh"
@@ -54,7 +57,7 @@ const uint32_t kOTAHeartbeatMs = 50;
 int CppAT::cpp_at_printf(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    int ret = comms_manager.iface_vprintf(SettingsManager::SerialInterface::kConsole, format, args);
+    int ret = comms_manager.iface_vprintf(comms_manager.ATReplyInterface(), format, args);
     va_end(args);
 
     return ret;
@@ -62,43 +65,51 @@ int CppAT::cpp_at_printf(const char* format, ...) {
 
 /** AT Utility Functions **/
 
+ATConsoleInput<CommsManager::kATCommandBufMaxLen>& CommsManager::ATInput() {
+    switch (at_source_) {
+        case ATSource::kUART: return uart_at_input_;
+        case ATSource::kNetwork: return network_at_input_;
+        default: return stdio_at_input_;
+    }
+}
+
+bool CommsManager::ReadATByte(char& c, bool& error) {
+    error = false;
+    switch (at_source_) {
+        case ATSource::kUART: {
+            if constexpr (!ADSBEE_COMMS_UART_CONSOLE) return false;
+            uint16_t value;
+            if (!queue_try_remove(&comms_uart_rx_queue_, &value)) return false;
+            c = static_cast<char>(value);
+            error = (value & 0xF00) != 0;
+            return true;
+        }
+        case ATSource::kNetwork:
+            return esp32_console_rx_queue.Dequeue(c);
+        default: {
+            int value = getchar_timeout_us(0);
+            if (value < 0) return false;
+            c = static_cast<char>(value);
+            return true;
+        }
+    }
+}
+
 int32_t CommsManager::ATReadConsole(char* buf, uint16_t max_len, uint32_t timeout_ms, bool terminate_on_newline) {
     uint16_t len = 0;
     uint32_t start_ms = get_time_since_boot_ms();
     while (len < max_len) {
-        int c = getchar_timeout_us(0);
-        char ch;
-        bool got_char = false;
-        if (c >= 0) {
-            ch = static_cast<char>(c);
-            got_char = true;
+        char c;
+        bool error;
+        if (ReadATByte(c, error)) {
+            if (error) return -1;
+            if (terminate_on_newline && (c == '\r' || c == '\n')) break;
+            buf[len++] = c;
         } else if (esp32.IsEnabled()) {
-            if (esp32_console_rx_queue.Dequeue(ch)) {
-                got_char = true;
-            } else {
-                esp32.Update();
-                // Console output printed while waiting (e.g. by the caller just before) would otherwise stay queued
-                // until the wait ends.
-                UpdateNetworkConsole();
-            }
+            esp32.Update();
+            UpdateNetworkConsole();
         }
-
-        if (got_char) {
-            if (terminate_on_newline && (ch == '\r' || ch == '\n')) {
-                while (getchar_timeout_us(0) >= 0) {
-                }
-                if (esp32.IsEnabled()) {
-                    esp32_console_rx_queue.Clear();
-                }
-                break;
-            }
-            buf[len++] = ch;
-            continue;
-        }
-
-        if (get_time_since_boot_ms() - start_ms > timeout_ms) {
-            return -1;
-        }
+        if (get_time_since_boot_ms() - start_ms > timeout_ms) return -1;
     }
     return static_cast<int32_t>(len);
 }
@@ -175,6 +186,7 @@ CPP_AT_CALLBACK(CommsManager::ATBaudRateCallback) {
             }
             uint32_t baud_rate;
             CPP_AT_TRY_ARG2NUM(1, baud_rate);
+            if (baud_rate == 0) CPP_AT_ERROR("Baud rate must be nonzero.");
             if (iface == SettingsManager::kGNSSUART &&
                 (baud_rate < SettingsManager::Settings::kMinGNSSUARTBaudrate ||
                  baud_rate > SettingsManager::Settings::kMaxGNSSUARTBaudrate)) {
@@ -391,14 +403,16 @@ CPP_AT_CALLBACK(CommsManager::ATFeedEnableCallback) {
 CPP_AT_CALLBACK(CommsManager::ATGNSSCallback) {
     switch (op) {
         case '?':
-            CPP_AT_CMD_PRINTF("=%d,%s,%d", settings_manager.settings.gnss_enabled,
+            CPP_AT_CMD_PRINTF("=%d,%s,%d,%d,%s", settings_manager.settings.gnss_enabled,
                               GNSSModuleTypeToStr(SettingsToGNSSModuleType(settings_manager.settings.gnss_receiver_type)),
-                              settings_manager.settings.gnss_notify);
+                              settings_manager.settings.gnss_notify, settings_manager.settings.gnss_diagnostics,
+                              SettingsManager::GNSSAntennaModeToStr(settings_manager.settings.gnss_antenna));
             CPP_AT_SILENT_SUCCESS();
             break;
         case '=': {
             if (!CPP_AT_HAS_ARG(0)) {
-                CPP_AT_ERROR("Requires AT+GNSS=<0|1>[,<NONE|GENERIC|UBX_MIA>[,<0|1>]].");
+                CPP_AT_ERROR(
+                    "Requires AT+GNSS=<0|1>[,<NONE|GENERIC|UBX_MIA>[,<notify>[,<diagnostics>[,<antenna>]]]].");
             }
 
             bool enabled;
@@ -439,6 +453,21 @@ CPP_AT_CALLBACK(CommsManager::ATGNSSCallback) {
                 }
             }
 
+            bool diagnostics = settings_manager.settings.gnss_diagnostics;
+            if (CPP_AT_HAS_ARG(3)) {
+                if (args[3] != "0" && args[3] != "1") CPP_AT_ERROR("GNSS diagnostics must be 0 or 1.");
+                diagnostics = args[3] == "1";
+            }
+            settings_manager.settings.gnss_diagnostics = diagnostics;
+            if (CPP_AT_HAS_ARG(4)) {
+                uint8_t mode = 0;
+                while (mode < SettingsManager::kNumGNSSAntennaModes &&
+                       args[4].compare(SettingsManager::kGNSSAntennaModeStrs[mode]) != 0)
+                    mode++;
+                if (mode == SettingsManager::kNumGNSSAntennaModes)
+                    CPP_AT_ERROR("GNSS antenna must be UNKNOWN, PASSIVE, ACTIVE, or ACTIVE_SUPERVISED.");
+                settings_manager.settings.gnss_antenna = static_cast<SettingsManager::GNSSAntennaMode>(mode);
+            }
             if (!ConfigureGNSSReceiver(enabled, type)) {
                 settings_manager.settings.gnss_enabled = enabled;
                 settings_manager.settings.gnss_receiver_type = GNSSModuleTypeToSettings(type);
@@ -462,8 +491,11 @@ CPP_AT_CALLBACK(CommsManager::ATGNSSFixCallback) {
 
     const NMEAParser::GNSSFix& fix = gnss->fix();
     char utc_time[9] = "--:--:--";
-    if (fix.utc_time_valid) {
-        snprintf(utc_time, sizeof(utc_time), "%02u:%02u:%02u", fix.utc_hour, fix.utc_minute, fix.utc_second);
+    uint64_t utc_unix_ms;
+    char utc_epoch[24] = "";
+    if (gnss->GetUTCUnixMs(utc_unix_ms)) {
+        FormatUTC(utc_unix_ms, "%H:%M:%S", utc_time, sizeof(utc_time));
+        snprintf(utc_epoch, sizeof(utc_epoch), "%llu", static_cast<unsigned long long>(utc_unix_ms));
     }
     // GNSS time on the MLAT counter: fresh PPS fit, MLAT counter rate vs GNSS time (ppm), last PPS residual and its RMS
     // (ns).
@@ -471,12 +503,254 @@ CPP_AT_CALLBACK(CommsManager::ATGNSSFixCallback) {
     char lat_str[kAWBDegStrMaxLen], lon_str[kAWBDegStrMaxLen];
     FormatAWBDeg(lat_str, sizeof(lat_str), fix.latitude_awb, 6);
     FormatAWBDeg(lon_str, sizeof(lon_str), fix.longitude_awb, 6);
-    CPP_AT_CMD_PRINTF("=%d,%s,%s,%ld,%.1f,%ld,%u,%s,%lu,%d,%.3f,%ld,%lu", gnss->HasValidFix(), lat_str, lon_str,
+    CPP_AT_CMD_PRINTF("=%d,%s,%s,%ld,%.1f,%ld,%u,%s,%lu,%s,%d,%.3f,%ld,%lu", gnss->HasValidFix(), lat_str, lon_str,
                       static_cast<long>(fix.altitude_ft), fix.heading_deg, static_cast<long>(fix.speed_kts),
                       static_cast<unsigned int>(fix.num_satellites), utc_time,
-                      static_cast<unsigned long>(gnss->pps_count()), pps.IsFresh(time_us_32()),
+                      static_cast<unsigned long>(gnss->pps_count()), utc_epoch, pps.IsFresh(time_us_32()),
                       static_cast<double>(pps.GetRateErrorPPB()) / 1000.0, static_cast<long>(pps.GetLastResidualNs()),
                       static_cast<unsigned long>(sqrtf(static_cast<float>(pps.GetMeanSquareResidualNs2()))));
+    CPP_AT_SILENT_SUCCESS();
+}
+
+// The only ownship position source today. The field exists so later sources fit without changing the command.
+static constexpr char kOwnshipSourceRxPosition[] = "RX_POSITION";
+
+// cppAT parses a positive number above INT32_MAX into a negative int32_t.
+static bool WrappedNegative(std::string_view arg, int32_t value) {
+    return value < 0 && arg.find('-') == std::string_view::npos;
+}
+
+CPP_AT_CALLBACK(CommsManager::ATOwnshipCallback) {
+    switch (op) {
+        case '?': {
+            Ownship::Snapshot s = ownship.Get(get_time_since_boot_ms());
+            char address[7] = "";
+            if (s.address != 0) snprintf(address, sizeof(address), "%06lX", static_cast<unsigned long>(s.address));
+            CPP_AT_CMD_PRINTF("=%s,%s,%s,%u", kOwnshipSourceRxPosition, address, s.callsign, s.emitter_category);
+            CPP_AT_SILENT_SUCCESS();
+            break;
+        }
+        case '=': {
+            if (CPP_AT_HAS_ARG(0) && args[0].compare(kOwnshipSourceRxPosition) != 0) {
+                CPP_AT_ERROR("Invalid source %.*s.", static_cast<int>(args[0].size()), args[0].data());
+            }
+            uint32_t address = 0;
+            if (CPP_AT_HAS_ARG(1)) CPP_AT_TRY_ARG2NUM_BASE(1, address, 16);
+            char callsign[Ownship::kCallsignMaxLen + 1] = "";
+            if (CPP_AT_HAS_ARG(2)) {
+                if (args[2].size() > Ownship::kCallsignMaxLen) {
+                    CPP_AT_ERROR("Callsign longer than %u characters.", Ownship::kCallsignMaxLen);
+                }
+                memcpy(callsign, args[2].data(), args[2].size());
+            }
+            // Wider than the category, so cppAT cannot truncate an out of range value into range.
+            uint32_t category = 0;
+            if (CPP_AT_HAS_ARG(3)) CPP_AT_TRY_ARG2NUM(3, category);
+            if (!ownship.SetIdentity(address, callsign, category)) {
+                CPP_AT_ERROR("Address above FFFFFF, callsign not letters and digits, or category above %u.",
+                             Ownship::kEmitterCategoryMax);
+            }
+            CPP_AT_SUCCESS();
+            break;
+        }
+    }
+    CPP_AT_ERROR("Operator '%c' not supported.", op);
+}
+
+CPP_AT_CALLBACK(CommsManager::ATOwnshipBaroCallback) {
+    uint32_t now_ms = get_time_since_boot_ms();
+    switch (op) {
+        case '?': {
+            Ownship::Snapshot s = ownship.Get(now_ms);
+            unsigned long age_ms = ownship.BaroAgeMs(now_ms);
+            if (!s.baro_valid) {
+                CPP_AT_CMD_PRINTF("=,,");
+            } else if (s.vertical_rate_valid) {
+                CPP_AT_CMD_PRINTF("=%ld,%ld,%lu", static_cast<long>(s.baro_altitude_ft),
+                                  static_cast<long>(s.vertical_rate_fpm), age_ms);
+            } else {
+                CPP_AT_CMD_PRINTF("=%ld,,%lu", static_cast<long>(s.baro_altitude_ft), age_ms);
+            }
+            CPP_AT_SILENT_SUCCESS();
+            break;
+        }
+        case '=': {
+            if (!CPP_AT_HAS_ARG(0)) {
+                CPP_AT_ERROR("Requires AT+OWNSHIP_BARO=<pressure_alt_ft>[,<vertical_rate_fpm>].");
+            }
+            int32_t altitude_ft;
+            CPP_AT_TRY_ARG2NUM(0, altitude_ft);
+            int32_t vertical_rate_fpm = 0;
+            if (CPP_AT_HAS_ARG(1)) CPP_AT_TRY_ARG2NUM(1, vertical_rate_fpm);
+            if (WrappedNegative(args[0], altitude_ft) ||
+                (CPP_AT_HAS_ARG(1) && WrappedNegative(args[1], vertical_rate_fpm))) {
+                CPP_AT_ERROR("Pressure altitude or vertical rate too large.");
+            }
+            ownship.SetBaro(altitude_ft, CPP_AT_HAS_ARG(1), vertical_rate_fpm, now_ms);
+            CPP_AT_SUCCESS();
+            break;
+        }
+    }
+    CPP_AT_ERROR("Operator '%c' not supported.", op);
+}
+
+CPP_AT_CALLBACK(CommsManager::ATOwnshipAHRSCallback) {
+    uint32_t now_ms = get_time_since_boot_ms();
+    switch (op) {
+        case '?': {
+            Ownship::Snapshot s = ownship.Get(now_ms);
+            if (!s.ahrs_valid) {
+                CPP_AT_CMD_PRINTF("=,,,,,,");
+                CPP_AT_SILENT_SUCCESS();
+            }
+            char fields[6][12] = {};
+            if (!std::isnan(s.roll_deg)) snprintf(fields[0], sizeof(fields[0]), "%.1f", s.roll_deg);
+            if (!std::isnan(s.pitch_deg)) snprintf(fields[1], sizeof(fields[1]), "%.1f", s.pitch_deg);
+            if (!std::isnan(s.heading_deg)) {
+                snprintf(fields[2], sizeof(fields[2]), "%.1f", s.heading_deg);
+                snprintf(fields[3], sizeof(fields[3]), "%c", s.heading_is_magnetic ? 'M' : 'T');
+            }
+            if (s.indicated_airspeed_kts >= 0) {
+                snprintf(fields[4], sizeof(fields[4]), "%ld", static_cast<long>(s.indicated_airspeed_kts));
+            }
+            if (s.true_airspeed_kts >= 0) {
+                snprintf(fields[5], sizeof(fields[5]), "%ld", static_cast<long>(s.true_airspeed_kts));
+            }
+            CPP_AT_CMD_PRINTF("=%s,%s,%s,%s,%s,%s,%lu", fields[0], fields[1], fields[2], fields[3], fields[4],
+                              fields[5], static_cast<unsigned long>(ownship.AHRSAgeMs(now_ms)));
+            CPP_AT_SILENT_SUCCESS();
+            break;
+        }
+        case '=': {
+            float roll_deg = NAN, pitch_deg = NAN, heading_deg = NAN;
+            int32_t ias_kts = -1, tas_kts = -1;
+            if (CPP_AT_HAS_ARG(0)) CPP_AT_TRY_ARG2NUM(0, roll_deg);
+            if (CPP_AT_HAS_ARG(1)) CPP_AT_TRY_ARG2NUM(1, pitch_deg);
+            if (CPP_AT_HAS_ARG(2)) CPP_AT_TRY_ARG2NUM(2, heading_deg);
+            bool magnetic = CPP_AT_HAS_ARG(3) && args[3].compare("M") == 0;
+            if (CPP_AT_HAS_ARG(3) && !magnetic && args[3].compare("T") != 0) {
+                CPP_AT_ERROR("Heading type must be T or M.");
+            }
+            if (CPP_AT_HAS_ARG(2) != CPP_AT_HAS_ARG(3)) CPP_AT_ERROR("Heading and heading type go together.");
+            if (CPP_AT_HAS_ARG(4)) CPP_AT_TRY_ARG2NUM(4, ias_kts);
+            if (CPP_AT_HAS_ARG(5)) CPP_AT_TRY_ARG2NUM(5, tas_kts);
+            if (ias_kts < -1 || tas_kts < -1 ||
+                !ownship.SetAHRS(roll_deg, pitch_deg, heading_deg, magnetic, ias_kts, tas_kts, now_ms)) {
+                CPP_AT_ERROR(
+                    "No value given, roll or pitch outside [-180, 180], heading outside [0, 360), or "
+                    "airspeed outside [0, %ld].",
+                    static_cast<long>(Ownship::kAirspeedMaxKts));
+            }
+            CPP_AT_SUCCESS();
+            break;
+        }
+    }
+    CPP_AT_ERROR("Operator '%c' not supported.", op);
+}
+
+#ifdef AIRGREP
+// Reply latency is the measurement, so nothing here touches a bus or logs.
+CPP_AT_CALLBACK(CommsManager::ATTimePingCallback) {
+    if (op != '=' || !CPP_AT_HAS_ARG(0)) CPP_AT_ERROR("Only AT+TIME_PING=<echo> is supported.");
+    AirgrepTimePing ping{.echo = args[0]};
+    if (gnss) {
+        ping.epoch_valid = gnss->GetUTCUnixMs(ping.epoch_ms);
+        ping.pps_count = gnss->pps_count();
+    }
+    char reply[AirgrepTimePing::kReplyMaxLen + 1];
+    if (!ping.Format(reply, sizeof(reply))) CPP_AT_ERROR("Echo must be 1 to 20 decimal digits.");
+    CPP_AT_PRINTF("%s", reply);
+    CPP_AT_SUCCESS();
+}
+#endif
+
+CPP_AT_CALLBACK(CommsManager::ATGNSSStatusCallback) {
+    if (op != '?') CPP_AT_ERROR("Only AT+GNSS_STATUS? is supported.");
+
+    constexpr char kUnknown[] = "UNKNOWN";
+    const char *module = kUnknown, *software = kUnknown, *hardware = kUnknown, *antenna = kUnknown, *bbr = kUnknown;;
+    const char *antenna_power = kUnknown, *sbas_mode = kUnknown, *sbas_system = kUnknown;
+    int max_cno = -1, seen = -1, no_signal = -1, searching = -1, acquired = -1, unusable = -1, locked = -1;
+    int ephemeris = -1, used = -1, healthy = -1, unhealthy = -1, sbas_satellites = -1, prc_cm = -1, ic_cm = -1;
+    if (UbloxMAXM10* m10 = gnss->M10()) {
+        uint32_t now_ms = get_time_since_boot_ms();
+        const UbloxMAXM10::Version& version = m10->version();
+        if (version.module[0]) module = version.module;
+        if (version.software[0]) software = version.software;
+        if (version.hardware[0]) hardware = version.hardware;
+        if (m10->rf().IsFresh(now_ms)) {
+            antenna = M10Strings::AntennaStatus(m10->rf().value.antenna_status);
+            antenna_power = M10Strings::AntennaPower(m10->rf().value.antenna_power);
+        }
+        if (m10->satellites().IsFresh(now_ms)) {
+            const M10Diagnostics::SatelliteSummary& s = m10->satellites().value;
+            max_cno = s.max_cno_dbhz, seen = s.count, no_signal = s.no_signal, searching = s.searching;
+            acquired = s.acquired, unusable = s.unusable, locked = s.locked, ephemeris = s.ephemeris;
+            used = s.used, healthy = s.healthy, unhealthy = s.unhealthy;
+        }
+        if (m10->sbas().IsFresh(now_ms)) {
+            const M10Diagnostics::SbasStatus& sbas = m10->sbas().value;
+            sbas_mode = M10Strings::SbasMode(sbas.mode);
+            sbas_system = M10Strings::SbasSystem(sbas.system);
+            sbas_satellites = sbas.count;
+            if (const M10Diagnostics::SbasSatellite* sv = sbas.FirstCorrected()) {
+                prc_cm = sv->range_correction_cm;
+                ic_cm = sv->ionosphere_correction_cm;
+            }
+        }
+        if (m10->sbas_known_configured()) {
+            bbr = "OK";
+        }
+    }
+    CPP_AT_CMD_PRINTF("=%s,%s,%s,%s,%.2f,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%d,%d,%d", module, software,
+                      hardware, bbr, gnss->fix().hdop, antenna, antenna_power, max_cno, seen, no_signal, searching, acquired, unusable, locked,
+                      ephemeris, used, healthy, unhealthy, sbas_mode, sbas_system, sbas_satellites, prc_cm, ic_cm);
+    CPP_AT_SILENT_SUCCESS();
+}
+
+CPP_AT_CALLBACK(CommsManager::ATGNSSDiagCallback) {
+    if (op != '?') CPP_AT_ERROR("Only AT+GNSS_DIAG? is supported.");
+    UbloxMAXM10* m10 = gnss->M10();
+    if (!m10 || !gnss->IsHealthy()) CPP_AT_ERROR("No M10 module is running.");
+    uint32_t now_ms = get_time_since_boot_ms();
+    if (m10->rf().valid) {
+        const M10Diagnostics::RfStatus& rf = m10->rf().value;
+        CPP_AT_PRINTF("RF: age=%lums jamming=%s antenna=%s power=%s noise=%u agc=%u cw=%u I=%d/%u Q=%d/%u\r\n",
+                          static_cast<unsigned long>(now_ms - m10->rf().received_ms), M10Strings::Jamming(rf.jamming),
+                          M10Strings::AntennaStatus(rf.antenna_status), M10Strings::AntennaPower(rf.antenna_power),
+                          rf.noise, rf.agc, rf.cw_suppression, rf.offset_i, rf.magnitude_i, rf.offset_q,
+                          rf.magnitude_q);
+    }
+    if (m10->sbas().valid) {
+        const M10Diagnostics::SbasStatus& sbas = m10->sbas().value;
+        CPP_AT_PRINTF("SBAS: age=%lums mode=%s system=%s geo=%u service=0x%02X satellites=%u flags=0x%02X\r\n",
+                          static_cast<unsigned long>(now_ms - m10->sbas().received_ms), M10Strings::SbasMode(sbas.mode),
+                          M10Strings::SbasSystem(sbas.system), sbas.geo, sbas.service, sbas.count, sbas.flags);
+        for (uint8_t i = 0; i < sbas.count && i < M10Diagnostics::kStoredSbasSatellites; i++) {
+            const M10Diagnostics::SbasSatellite& sv = sbas.satellites[i];
+            CPP_AT_PRINTF("SBAS:  sv=%u udre=%u sys=%u service=0x%02X prc=%dcm ic=%dcm\r\n", sv.id, sv.udre,
+                              sv.system, sv.service, sv.range_correction_cm, sv.ionosphere_correction_cm);
+        }
+    }
+    M10Diagnostics::CommsStatus comms;
+    if (!m10->PollComms(comms)) CPP_AT_ERROR("MON-COMMS poll failed.");
+    for (uint8_t i = 0; i < comms.count && i < M10Diagnostics::kStoredCommsPorts; i++) {
+        const M10Diagnostics::CommsPort& port = comms.ports[i];
+        CPP_AT_PRINTF("COMMS: txErrors=0x%02X port=%s tx=%luB/%u%%/peak %u%% pending=%u rx=%luB/%u%%/peak %u%% "
+                          "pending=%u overrun=%u ubx=%u nmea=%u rtcm2=%u rtcm3=%u skipped=%lu\r\n",
+                          comms.tx_errors, M10Strings::Port(port.id), static_cast<unsigned long>(port.tx_bytes),
+                          port.tx_usage, port.tx_peak_usage, port.tx_pending, static_cast<unsigned long>(port.rx_bytes),
+                          port.rx_usage, port.rx_peak_usage, port.rx_pending, port.overrun_errors, port.messages[0],
+                          port.messages[1], port.messages[2], port.messages[3],
+                          static_cast<unsigned long>(port.skipped_bytes));
+    }
+    M10Diagnostics::Hw3Status hw3;
+    if (!m10->PollHw3(hw3)) CPP_AT_ERROR("MON-HW3 poll failed.");
+    CPP_AT_PRINTF("HW3: flags=0x%02X hw=%s pins=%u\r\n", hw3.flags, hw3.hardware_version, hw3.count);
+    for (uint8_t i = 0; i < hw3.count && i < M10Diagnostics::kStoredHw3Pins; i++) {
+        CPP_AT_PRINTF("HW3:  pin=%u mask=0x%04X virtual=%u\r\n", hw3.pins[i].id, hw3.pins[i].mask,
+                          hw3.pins[i].virtual_pin);
+    }
     CPP_AT_SILENT_SUCCESS();
 }
 
@@ -529,6 +803,7 @@ CPP_AT_CALLBACK(CommsManager::ATDeviceInfoCallback) {
 #else
             CPP_AT_PRINTF("RP2040 Firmware Build: Release\r\n");
 #endif
+            CPP_AT_PRINTF("RP2040 Build Profile: %s\r\n", ADSBEE_BUILD_PROFILE);
             RAMMonitor::Usage ram = RAMMonitor::GetUsage();
             CPP_AT_PRINTF("RP2040 RAM: %lu B heap, %lu B free, stack peak %lu B core 0, %lu B core 1\r\n",
                           (unsigned long)ram.heap_in_use_bytes, (unsigned long)ram.free_bytes,
@@ -546,6 +821,12 @@ CPP_AT_CALLBACK(CommsManager::ATDeviceInfoCallback) {
                               (unsigned long)tx_drop_count[iface]);
             }
             CPP_AT_PRINTF("\r\n");
+
+#if ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+            CPP_AT_PRINTF("Sub-GHz Protocol: FLARM FAMP (receive only)\r\n");
+#else
+            CPP_AT_PRINTF("Sub-GHz Protocol: UAT\r\n");
+#endif
 
             for (uint16_t i = 0; i < SettingsManager::DeviceInfo::kNumOTAKeys; i++) {
                 CPP_AT_PRINTF("OTA Key %d: %s\r\n", i, device_info.ota_keys[i]);
@@ -1103,6 +1384,7 @@ CPP_AT_CALLBACK(CommsManager::ATFeedCallback) {
                 if (i == SettingsManager::ReportingProtocol::kNumProtocols) {
                     CPP_AT_ERROR("Unknown protocol '%.*s'.", (int)args[4].length(), args[4].data());
                 }
+                if (i == SettingsManager::kAirgrep) CPP_AT_ERROR("AIRGREP is a serial output protocol.");
                 feed_protocol = static_cast<SettingsManager::ReportingProtocol>(i);
             }
             SettingsManager::FeedTransport feed_transport = s.feed_transports[index];
@@ -1553,15 +1835,15 @@ CPP_AT_CALLBACK(CommsManager::ATOTACallback) {
                         adsbee.SetReceiver1090Enable(receiver_was_enabled);  // Re-enable receiver before exit.
                         // Senders that don't wait for READY send the payload anyway: drop it, since an image slice
                         // holds text lines like "AT+OTA=ERASE" that the parser would run.
-                        at_console_guard_.BeginBinaryPayload(len_bytes);
-                        at_console_guard_.EndBinaryPayload(0, get_time_since_boot_ms());
+                        ATInput().guard.BeginBinaryPayload(len_bytes);
+                        ATInput().guard.EndBinaryPayload(0, get_time_since_boot_ms());
                         CPP_AT_ERROR("Write length %u exceeds maximum %u Bytes.", len_bytes, kOTAWriteMaxLenBytes);
                     }
                     uint8_t* buf = ota_write_buf_;
 
                     // From READY on, the next len_bytes console bytes are payload. The guard keeps any nested
                     // UpdateAT() off the input and discards whatever part of the payload arrives late.
-                    at_console_guard_.BeginBinaryPayload(len_bytes);
+                    ATInput().guard.BeginBinaryPayload(len_bytes);
                     // Send OK to indicate that we're ready to receive data.
                     CPP_AT_PRINTF("READY\r\n");
                     // The sender waits for READY before sending the payload, so send it now. Console output is batched
@@ -1573,7 +1855,7 @@ CPP_AT_CALLBACK(CommsManager::ATOTACallback) {
                     esp32.update_interval_ms = kOTAHeartbeatMs;  // Faster heartbeat during OTA.
                     int32_t buf_len_bytes = ATReadConsole(reinterpret_cast<char*>(buf), len_bytes, kOTAWriteTimeoutMs);
                     esp32.update_interval_ms = old_esp32_heartbeat_ms;  // Restore old heartbeat.
-                    at_console_guard_.EndBinaryPayload(buf_len_bytes, get_time_since_boot_ms());
+                    ATInput().guard.EndBinaryPayload(buf_len_bytes, get_time_since_boot_ms());
 
                     if (buf_len_bytes < 0) {
                         adsbee.SetReceiver1090Enable(receiver_was_enabled);  // Re-enable receiver before exit.
@@ -1655,6 +1937,36 @@ CPP_AT_HELP_CALLBACK(CommsManager::ATOTAHelpCallback) {
         "OTA write operation of num_bytes (at most 4096) to offset bytes from the start of the partition with provided "
         "CRC32 checksum. Will respond with READY, and then OK when complete, or ERROR if checksum doesn't match or "
         "timeout reached.\r\n");
+}
+
+CPP_AT_CALLBACK(CommsManager::ATLogCategoryCallback) {
+    switch (op) {
+        case '?':
+            CPP_AT_PRINTF("%s=", def.command.data());
+            if (log_categories_.count() == 0) CPP_AT_PRINTF("%s", LogCategoryFilter::kAll.data());
+            for (uint8_t i = 0; i < log_categories_.count(); i++) {
+                std::string_view prefix = log_categories_.prefix(i);
+                CPP_AT_PRINTF(i == 0 ? "%.*s" : ",%.*s", static_cast<int>(prefix.length()), prefix.data());
+            }
+            CPP_AT_PRINTF("\r\n");
+            CPP_AT_SILENT_SUCCESS();
+            break;
+        case '=':
+            switch (log_categories_.Set(args, num_args)) {
+                case LogCategoryFilter::kOk:
+                    CPP_AT_SUCCESS();
+                case LogCategoryFilter::kTooMany:
+                    CPP_AT_ERROR("At most %u log categories are supported.", LogCategoryFilter::kMaxPrefixes);
+                case LogCategoryFilter::kTooLong:
+                    CPP_AT_ERROR("A log category is at most %u characters.", LogCategoryFilter::kPrefixMaxLen);
+                case LogCategoryFilter::kEmpty:
+                    CPP_AT_ERROR("A log category must not be empty.");
+                case LogCategoryFilter::kAllNotAlone:
+                    CPP_AT_ERROR("* cannot be combined with other log categories.");
+            }
+            break;
+    }
+    CPP_AT_ERROR("Operator '%c' not supported.", op);
 }
 
 CPP_AT_CALLBACK(CommsManager::ATLogLevelCallback) {
@@ -2259,8 +2571,9 @@ static void PrintSettingsJSON() {
         CPP_AT_PRINTF("\"SWARM\":[%d,\"%s\",\"%s\"],", s.swarm_enabled, JSONEscapeStr(s.swarm_server, esc, sizeof(esc)),
                       masked);
     }
-    CPP_AT_PRINTF("\"GNSS\":[%d,\"%s\",%d],", s.gnss_enabled,
-                  GNSSModuleTypeToStr(SettingsToGNSSModuleType(s.gnss_receiver_type)), s.gnss_notify);
+    CPP_AT_PRINTF("\"GNSS\":[%d,\"%s\",%d,%d,\"%s\"],", s.gnss_enabled,
+                  GNSSModuleTypeToStr(SettingsToGNSSModuleType(s.gnss_receiver_type)), s.gnss_notify, s.gnss_diagnostics,
+                  SettingsManager::GNSSAntennaModeToStr(s.gnss_antenna));
     CPP_AT_PRINTF("\"HOSTNAME\":[\"%s\"],", JSONEscapeStr(cns.hostname, esc, sizeof(esc)));
     CPP_AT_PRINTF("\"IP_MODE\":[\"%s\"],", SettingsManager::IPModeToStr(s.ip_mode));
     CPP_AT_PRINTF("\"LED_ENABLE\":[%d],", s.led_enabled);
@@ -2820,23 +3133,50 @@ const CppAT::ATCommandDef_t at_command_list[] = {
      .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATSwarmCallback, comms_manager)},
     {.command = "GNSS",
      .min_args = 0,
-     .max_args = 3,
-     .help_string = "AT+GNSS=enable: <0|1>[, type: <NONE|GENERIC|UBX_MIA>[,notify: <0|1>]]\r\n\tEnable or disable GNSS power, optionally "
+     .max_args = 5,
+     .help_string = "AT+GNSS=<enable>[,<type>[,<notify>[,<diagnostics>[,<antenna>]]]]\r\n\tEnable or disable GNSS power, optionally "
                     "select the GNSS type, and enable GNSS_FIX log messages for when the GNSS fix becomes valid or invalid. Notify defaults to off. "
-                    "Notifications are INFO-level log messages: they only appear on the console with AT+LOG_LEVEL=INFO. "
+                    "Notifications require AT+LOG_LEVEL=INFO. Diagnostics enables five-second M10 RF reports and errors/warnings for AIRGREP output. "
+                    "Diagnostics defaults to off; omitting it preserves the saved setting. "
                     "Poll AT+GNSS_FIX? to read the fix programmatically. "
-                    "Type is optional, when not present the last configured type is reused, default is NONE; GNSS cannot be enabled while the saved type is NONE."
-                    "\r\n\tAT+GNSS?\r\n\tQuery the GNSS system state, type, and notification setting",
+                    "Type is optional, when not present the last configured type is reused, default is NONE; GNSS cannot be enabled while the saved type is NONE. "
+                    "Antenna is UNKNOWN (default), PASSIVE, ACTIVE or ACTIVE_SUPERVISED; ACTIVE_SUPERVISED turns on the M10 antenna "
+                    "supervisor on boards wired for it. Omitting it preserves the saved setting."
+                    "\r\n\tAT+GNSS?\r\n\tQuery the GNSS system state, type, notification, diagnostics and antenna settings",
      .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATGNSSCallback, comms_manager)},
     {.command = "GNSS_FIX",
      .min_args = 0,
      .max_args = 0,
      .help_string = "AT+GNSS_FIX?\r\n\tReturn fix validity, latitude and longitude in degrees, altitude in feet, "
                     "heading in degrees true, groundspeed in knots, active satellites, UTC time, PPS count "
-                    "since the last GNSS enable or disable operation, then GNSS time on the MLAT counter: PPS valid "
+                    "since the last GNSS enable or disable operation, UTC epoch in ms, then GNSS time on the MLAT counter: PPS valid "
                     "(1: UTC timestamps available), MLAT clock rate vs GNSS time in ppm, last PPS residual in ns and "
                     "its RMS in ns.",
      .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATGNSSFixCallback, comms_manager)},
+    {.command = "GNSS_STATUS",
+     .min_args = 0,
+     .max_args = 0,
+     .help_string =
+         "AT+GNSS_STATUS?\r\n\tReturn module, software version, hardware version, HDOP, antenna status "
+         "[INIT DONTKNOW OK SHORT OPEN], antenna power [OFF ON DONTKNOW], best C/N0 in dBHz, satellites seen, then satellites with no signal, searching, acquired, unusable, locked, with "
+         "ephemeris, used, healthy and unhealthy, SBAS mode, SBAS system, satellites in the SBAS report, and the "
+         "first corrected satellite's pseudorange and ionosphere corrections in cm. Reads stored records only. "
+         "Missing or older than 15 s reads -1 or UNKNOWN. Everything but HDOP comes from the M10.",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATGNSSStatusCallback, comms_manager)},
+#ifdef AIRGREP
+    {.command = "TIME_PING",
+     .min_args = 1,
+     .max_args = 1,
+     .help_string = "AT+TIME_PING=<echo>\r\n\tReturn the echo token (1 to 20 decimal digits) unchanged, the PPS "
+                    "disciplined UTC epoch in ms (empty when unavailable) and the PPS count, then OK.",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATTimePingCallback, comms_manager)},
+#endif
+    {.command = "GNSS_DIAG",
+     .min_args = 0,
+     .max_args = 0,
+     .help_string = "AT+GNSS_DIAG?\r\n\tPrint the latest M10 RF and SBAS records with their age, then poll MON-COMMS "
+                    "and MON-HW3 from the module. For people, not for parsing.",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATGNSSDiagCallback, comms_manager)},
     {.command = "HOSTNAME",
      .min_args = 0,
      .max_args = 1,
@@ -2865,6 +3205,15 @@ const CppAT::ATCommandDef_t at_command_list[] = {
      .help_string = "AT+LED_ENABLE=<enabled>\r\n\tEnable or disable the hardware status/activity "
                     "LEDs.\r\n\tAT+LED_ENABLE?\r\n\tQuery whether the hardware LEDs are enabled.",
      .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATLEDEnableCallback, comms_manager)},
+    {.command = "LOG_CATEGORY",
+     .min_args = 0,
+     .max_args = CppAT::kMaxNumArgs,
+     .help_string =
+         "AT+LOG_CATEGORY=<prefix>[,<prefix>...]\r\n\tPrint only INFO and WARNING lines whose tag starts with one of "
+         "up to 8 prefixes of at most 64 characters, e.g. UbloxMAXM10,ESP32SerialFlasher. Errors always print. Not "
+         "saved.\r\n\t"
+         "AT+LOG_CATEGORY=*\r\n\tPrint every category (default).\r\n\tAT+LOG_CATEGORY?\r\n\tQuery the categories.",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATLogCategoryCallback, comms_manager)},
     {.command = "LOG_LEVEL",
      .min_args = 0,
      .max_args = 1,
@@ -2907,6 +3256,36 @@ const CppAT::ATCommandDef_t at_command_list[] = {
      .max_args = 4,
      .help_callback = CPP_AT_BIND_MEMBER_HELP_CALLBACK(CommsManager::ATOTAHelpCallback, comms_manager),
      .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATOTACallback, comms_manager)},
+    {.command = "OWNSHIP",
+     .min_args = 0,
+     .max_args = 4,
+     .help_string =
+         "AT+OWNSHIP=<source [RX_POSITION]>,<address>,<callsign>,<category>\r\n\t"
+         "Ownship identity for GDL90, RAM only. address: hex ICAO address, empty for none (the EFB then detects "
+         "ownship itself). callsign: up to 8 letters and digits, empty for ADSBEE. category: GDL90 emitter category "
+         "0 to 39, empty for 0 (unknown). Position comes from AT+RX_POSITION (GNSS or ICAO).\r\n\t"
+         "AT+OWNSHIP?\r\n\t+OWNSHIP=RX_POSITION,ABC123,N123,1",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATOwnshipCallback, comms_manager)},
+    {.command = "OWNSHIP_AHRS",
+     .min_args = 0,
+     .max_args = 6,
+     .help_string =
+         "AT+OWNSHIP_AHRS=[roll_deg],[pitch_deg],[heading_deg],[T|M],[ias_kts],[tas_kts]\r\n\t"
+         "Attitude for the ForeFlight AHRS message, RAM only, expires after 5 s. Empty fields are sent as unknown, "
+         "at least one value is required. "
+         "Roll positive right wing down, pitch positive nose up, both -180 to 180. Heading 0 to <360, T true or M "
+         "magnetic, never track.\r\n\t"
+         "AT+OWNSHIP_AHRS?\r\n\t+OWNSHIP_AHRS=<roll>,<pitch>,<heading>,<T|M>,<ias>,<tas>,<age_ms>",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATOwnshipAHRSCallback, comms_manager)},
+    {.command = "OWNSHIP_BARO",
+     .min_args = 0,
+     .max_args = 2,
+     .help_string =
+         "AT+OWNSHIP_BARO=<pressure_alt_ft>[,<vertical_rate_fpm>]\r\n\t"
+         "Ownship pressure altitude (1013.25 hPa reference, not QNH corrected) for the GDL90 ownship report, RAM "
+         "only, expires after 5 s.\r\n\t"
+         "AT+OWNSHIP_BARO?\r\n\t+OWNSHIP_BARO=<pressure_alt_ft>,<vertical_rate_fpm>,<age_ms>",
+     .callback = CPP_AT_BIND_MEMBER_CALLBACK(CommsManager::ATOwnshipBaroCallback, comms_manager)},
     {.command = "PROTOCOL_OUT",
      .min_args = 0,
      .max_args = 2,
@@ -3063,63 +3442,37 @@ const CppAT::ATCommandDef_t at_command_list[] = {
 };
 const uint16_t at_command_list_num_commands = sizeof(at_command_list) / sizeof(at_command_list[0]);
 
-bool CommsManager::UpdateAT() {
-    // While an AT+OTA=WRITE payload is being read, every console byte belongs to ATReadConsole(). UpdateAT() can be
-    // reached from inside that callback (network_console_putc() used to call it), so don't touch the input then.
-    if (at_console_guard_.PayloadInProgress()) {
-        return true;
+void CommsManager::ParseAT(ATSource source, std::string_view line) {
+    at_source_ = source;
+    at_command_active_ = true;
+    at_parser_.ParseMessage(line);
+    at_command_active_ = false;
+    if (pending_comms_baud_ != 0) {
+        // Finish the acknowledgement at the old baud rate.
+        uart_tx_wait_blocking(config_.comms_uart_handle);
+        SetBaudRate(SettingsManager::kCommsUART, pending_comms_baud_);
+        pending_comms_baud_ = 0;
     }
-    // Check for new AT commands from STDIO. One command per call: commands sent back to back must not keep the main
-    // loop (and its watchdog feed) from running.
-    int ci = getchar_timeout_us(0);
-    bool command_parsed = false;
-    while (ci != PICO_ERROR_TIMEOUT) {
-        CPUMonitor::WorkScope work;
-        switch (stdio_at_line_.Push(static_cast<char>(ci), get_time_since_boot_ms())) {
-            case ATLineAssembler<kATCommandBufMaxLen>::kLine:
-                at_parser_.ParseMessage(stdio_at_line_.line());
-                command_parsed = true;
-                break;
-            case ATLineAssembler<kATCommandBufMaxLen>::kOverflow:
-                CONSOLE_ERROR("CommsManager::UpdateAT", "AT command buffer overflow.");
-                break;
-            case ATLineAssembler<kATCommandBufMaxLen>::kBinaryLine:
-                CONSOLE_WARNING("CommsManager::UpdateAT", "Dropped a console line containing binary data.");
-                break;
-            default:
-                break;
-        }
-        if (at_console_guard_.PayloadInProgress()) {
-            return true;  // A command above started reading a binary payload (can't happen after it returns, but be safe).
-        }
-        if (command_parsed) {
-            break;
-        }
-        ci = getchar_timeout_us(0);
-    }
+    at_source_ = ATSource::kUSB;
+}
 
-    if (esp32.IsEnabled()) {
-        // Receive incoming network console characters.
+bool CommsManager::UpdateAT() {
+    if (at_command_active_) return true;
+    for (ATSource source : {ATSource::kUSB, ATSource::kNetwork, ATSource::kUART}) {
+        if (source == ATSource::kUART && !ADSBEE_COMMS_UART_CONSOLE) continue;
+        at_source_ = source;
+        auto& input = ATInput();
         char c;
-        while (!at_console_guard_.PayloadInProgress() && esp32_console_rx_queue.Dequeue(c)) {
+        bool error;
+        // Bound work so a continuous sender cannot starve receiver processing.
+        for (uint16_t i = 0; i < kATCommandBufMaxLen && ReadATByte(c, error); ++i) {
             CPUMonitor::WorkScope work;
-            switch (network_at_line_.Push(c, get_time_since_boot_ms())) {
-                case ATLineAssembler<kATCommandBufMaxLen>::kLine:
-                    CONSOLE_INFO("CommsManager::UpdateAT", "Received network console message: %.*s\r\n",
-                                 (int)network_at_line_.line().length(), network_at_line_.line().data());
-                    at_parser_.ParseMessage(network_at_line_.line());
-                    break;
-                case ATLineAssembler<kATCommandBufMaxLen>::kOverflow:
-                    CONSOLE_ERROR("CommsManager::UpdateAT", "Network console buffer overflow.");
-                    break;
-                case ATLineAssembler<kATCommandBufMaxLen>::kBinaryLine:
-                    CONSOLE_WARNING("CommsManager::UpdateAT", "Dropped a network console line containing binary data.");
-                    break;
-                default:
-                    break;
+            if (input.Push(c, get_time_since_boot_ms(), error)) {
+                ParseAT(source, input.line());
+                break;
             }
         }
     }
-
+    at_source_ = ATSource::kUSB;
     return true;
 }

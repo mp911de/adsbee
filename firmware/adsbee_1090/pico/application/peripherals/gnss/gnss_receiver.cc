@@ -7,6 +7,14 @@
 #include "cpu_utils.hh"
 #include "geo_utils.hh"
 #include "hal.hh"               // For get_time_since_boot_ms().
+#include "ublox_max_m10_telemetry.hh"
+#include "utc_time.hh"
+
+void GNSSReceiver::ParkTx() {
+    gpio_set_dir(config_.uart_tx_pin, GPIO_IN);
+    gpio_set_function(config_.uart_tx_pin, GPIO_FUNC_SIO);
+    gpio_disable_pulls(config_.uart_tx_pin);
+}
 
 void GNSSReceiver::ClaimUart() {
     // Bring the GNSS UART up to a known state. uart0 is shared with the ESP32 flasher (GPIO 16/17),
@@ -20,7 +28,12 @@ void GNSSReceiver::ClaimUart() {
     // uart_deinit() first mirrors the clean-peripheral state the ESP32 flasher's DeInit() hands us on
     // the post-flash path (which is why GNSS bring-up is reliable there but flaky on cold boot).
     uart_deinit(config_.uart_handle);
-    gpio_set_function(config_.uart_tx_pin, GPIO_FUNC_UART);
+    if (module_type_ == BSP::kGNSSModuleUbloxMAXM10 && (!active_ || initializing_)) {
+        ParkTx();
+    } else {
+        gpio_set_function(config_.uart_tx_pin, GPIO_FUNC_UART);
+    }
+    gpio_disable_pulls(config_.uart_rx_pin);
     gpio_set_function(config_.uart_rx_pin, GPIO_FUNC_UART);
     uart_set_translate_crlf(config_.uart_handle, false);
     uart_init(config_.uart_handle, GetLinkBaudrate());
@@ -41,16 +54,17 @@ bool GNSSReceiver::Init() {
         return false;
     }
 
-    active_ = true;
-
     SetEnable(false);
 
     // ClaimUart() already brings the hardware up at GetLinkBaudrate() so we can talk to the
     // receiver. Do not also route through comms_manager.SetBaudRate() here: that call persists its
     // argument into settings_manager.settings.baud_rates[kGNSSUART], which would silently overwrite
-    // the user-configured/persisted baud rate with the receiver's link rate on every boot.
-    ClaimUart();
-    EnableRxInterrupt();
+    // the user-configured/persisted baud rate with the receiver's hardcoded probing default on every
+    // boot.
+    if (module_type_ != BSP::kGNSSModuleUbloxMAXM10) {
+        ClaimUart();
+        EnableRxInterrupt();
+    }
 
     // Do not send anything here. Update() starts a generic receiver's passive probe immediately and
     // applies the non-blocking power-on delay only to vendor-specific initialization commands.
@@ -65,7 +79,7 @@ bool GNSSReceiver::Init() {
     notify_has_emitted_ = false;
     notify_last_timestamp_ms_ = 0;
 
-     SetEnable(true);
+    SetEnable(true);
 
     return true;
 }
@@ -84,15 +98,8 @@ bool GNSSReceiver::Update() {
     // configuration step failed. A valid NMEA fix is still usable in that situation.
     if (!active_) return true;
 
-    // PPS pulses are normally wide relative to the main-loop period, so polling avoids installing a
-    // second RP2040 GPIO callback (the ADS-B demodulator already owns the bank IRQ callback).
-    if (config_.pps_pin != UINT16_MAX) {
-        bool pps_level = gpio_get(config_.pps_pin);
-        if (pps_level && !pps_last_level_) pps_count_++;
-        pps_last_level_ = pps_level;
-    }
-
     uint32_t now_ms = get_time_since_boot_ms();
+    if (auto* telemetry = Telemetry()) telemetry->SetEnabled(settings_manager.settings.gnss_diagnostics);
     // SendInitCommands() may parse NMEA received during its probe, so establish the timestamp
     // before initialization as well as before the normal UART drain below.
     parser_.SetTimestampMs(now_ms);
@@ -101,6 +108,9 @@ bool GNSSReceiver::Update() {
             module_type_ == BSP::kGNSSModuleGeneric ? 0 : kVendorPowerOnDelayMs;
         if (now_ms - power_on_timestamp_ms_ < power_on_delay_ms) return true;
         initializing_ = false;
+        if (module_type_ == BSP::kGNSSModuleUbloxMAXM10) {
+            gpio_set_function(config_.uart_tx_pin, GPIO_FUNC_UART);
+        }
 
         // This is the first communication with the receiver after power was asserted.
         switch (module_type_) {
@@ -171,12 +181,9 @@ bool GNSSReceiver::Update() {
     char c;
     while (ReadBufferedByte(c)) {
         CPUMonitor::WorkScope work;
+        IngestModuleByte(static_cast<uint8_t>(c), now_ms);
         NMEAParser::SentenceType result = parser_.IngestByte(c);
-        if (result == NMEAParser::kSentenceRMC) {
-            LabelPPSEdge();
-        }
-        // TEMPORARY: also feed the byte to the receiver-specific binary sniffer (UBX for ublox).
-        DebugIngestByte(c);
+        if (result == NMEAParser::kSentenceRMC) LabelPPSEdge();
         // TEMPORARY debug instrumentation (remove once root cause found).
         debug_total_rx_bytes_++;
         if (result != NMEAParser::kSentenceNone) {
@@ -210,10 +217,12 @@ bool GNSSReceiver::Update() {
 
     // TEMPORARY: periodically dump module RF/antenna status (ublox UBX-MON-RF) to diagnose 0-sats.
     // Throttled harder than the counter print because polling UBX briefly competes with the NMEA drain.
+#ifndef AIRGREP
     if (healthy_ && now_ms - debug_last_rf_dump_timestamp_ms_ >= kDebugRfDumpIntervalMs) {
         debug_last_rf_dump_timestamp_ms_ = now_ms;
         DebugDumpModuleStatus();
     }
+#endif
 
     bool current_fix_valid = HasValidFix();
     if (current_fix_valid != notify_observed_valid_) {
@@ -228,8 +237,9 @@ bool GNSSReceiver::Update() {
         (!notify_has_emitted_ || now_ms - notify_last_timestamp_ms_ >= kFixNotifyMinIntervalMs)) {
         const GNSSFix& f = parser_.fix();
         char utc_time[9] = "--:--:--";
-        if (f.utc_time_valid) {
-            snprintf(utc_time, sizeof(utc_time), "%02u:%02u:%02u", f.utc_hour, f.utc_minute, f.utc_second);
+        uint64_t utc_unix_ms;
+        if (GetUTCUnixMs(utc_unix_ms)) {
+            FormatUTC(utc_unix_ms, "%H:%M:%S", utc_time, sizeof(utc_time));
         }
         char lat_str[kAWBDegStrMaxLen], lon_str[kAWBDegStrMaxLen];
         FormatAWBDeg(lat_str, sizeof(lat_str), f.latitude_awb, 6);
@@ -246,10 +256,12 @@ bool GNSSReceiver::Update() {
 }
 
 void GNSSReceiver::SuspendForUartHandover() {
+    DiscardModuleStream();
     // Nothing to park if the module never came up: its pins aren't driving UART0 with real traffic,
     // and skipping avoids stalling the flash path on boards with no GNSS.
     if (!active_ || suspended_) return;
     suspended_ = true;
+    parser_.InvalidateUTC();
     // Stop UART0 RX IRQ activity and discard queued GNSS bytes before the ESP32 flasher re-routes
     // the same peripheral. The flasher uses polling and must have sole ownership of UART0.
     DisableRxInterrupt();
@@ -271,9 +283,8 @@ void GNSSReceiver::ResumeAfterUartHandover() {
     // through comms_manager.SetBaudRate() here and clobber the persisted setting.
     ClaimUart();
     EnableRxInterrupt();
-    // The module kept running throughout, so no re-power/boot delay is needed. Re-assert only the
-    // runtime message-output config (cheap, non-destructive) so NMEA output resumes.
-    ResendRuntimeConfig();
+    // A running module needs only runtime configuration. Startup retains its original delay.
+    if (!initializing_) ResendRuntimeConfig();
     suspended_ = false;
 }
 
@@ -299,13 +310,24 @@ void GNSSReceiver::FlushRx() {
     irq_set_enabled(irq_num, true);
 }
 
+uint32_t GNSSReceiver::pps_count() const {
+    return active_ ? adsbee.PPSCount() - pps_start_count_ : 0;
+}
+
 void GNSSReceiver::LabelPPSEdge() {
     PPSClock::Edge latest, previous;
-    uint32_t num_edges = adsbee.GetPPSEdges(latest, previous);
+    uint32_t num_edges = adsbee.GetPPSEdges(latest, previous) - pps_start_count_;
+    const uint32_t now_us = time_us_32();
+    uint64_t utc_ms;
+    if (num_edges && parser_.GetLastUTCUnixMs(utc_ms)) {
+        device_clock_.Label(latest.time_us, now_us, utc_ms);
+    } else {
+        device_clock_.Invalidate();
+    }
     uint64_t unix_seconds = 0;
     bool rmc_valid = parser_.GetRMCUnixSeconds(unix_seconds);
     PPSClock::Result result =
-        pps_clock_.OnRMC(rmc_valid, parser_.RMCIsLeapSecond(), unix_seconds, num_edges, latest, previous, time_us_32());
+        pps_clock_.OnRMC(rmc_valid, parser_.RMCIsLeapSecond(), unix_seconds, num_edges, latest, previous, now_us);
     if (result == PPSClock::kRestarted || result == PPSClock::kLeapSecond) pps_restarted_ = true;
     if (result == PPSClock::kLabeled && pps_clock_.IsSynced()) {
         pps_time_step_ = pps_restarted_;
@@ -315,15 +337,33 @@ void GNSSReceiver::LabelPPSEdge() {
 }
 
 void GNSSReceiver::SetEnable(bool enabled) {
+    DiscardModuleStream();
+    if (module_type_ == BSP::kGNSSModuleUbloxMAXM10) {
+        if (!enabled) {
+            ParkTx();
+            suspended_ = false;
+            healthy_ = false;
+        } else if (!active_) {
+            // Arm reception before power, then leave TX disconnected for the startup interval.
+            initializing_ = true;
+            ClaimUart();
+            EnableRxInterrupt();
+            power_on_timestamp_ms_ = get_time_since_boot_ms();
+            last_init_attempt_timestamp_ms_ = power_on_timestamp_ms_;
+            unhealthy_retry_count_ = 0;
+        }
+    }
     // The edge interrupt runs while the receiver is enabled (powered or not: the module may be powered externally).
     adsbee.SetPPSPin(enabled ? config_.pps_pin : UINT16_MAX);
     pps_clock_.Restart();
     pps_restarted_ = true;
     if (!enabled) {
+        parser_.InvalidateUTC();
         power_enable_pending_ = false;
         DisableRxInterrupt();
     }
-    pps_count_ = 0;
+    pps_start_count_ = adsbee.PPSCount();
+    device_clock_.Invalidate();
     active_ = enabled;
     if (!enabled) initializing_ = false;
     if (config_.enable_pin == UINT16_MAX) return;  // Not connected.
@@ -413,6 +453,15 @@ bool GNSSReceiver::HasValidFix() const {
     const GNSSFix& f = parser_.fix();
     if (!f.valid) return false;
     return (get_time_since_boot_ms() - f.last_update_timestamp_ms) < kFixStaleTimeoutMs;
+}
+
+bool GNSSReceiver::GetUTCUnixMs(uint64_t& utc_unix_ms) const {
+    if (!active_ || suspended_ || (module_type_ != BSP::kGNSSModuleGeneric && !healthy_) ||
+        !parser_.GetUTCUnixMs(get_time_since_boot_ms(), utc_unix_ms)) {
+        return false;
+    }
+    device_clock_.GetUTCUnixMs(time_us_32(), utc_unix_ms);
+    return true;
 }
 
 bool GNSSReceiver::GetAltitudeStdDevCm(int32_t& std_dev_cm) const {

@@ -537,8 +537,9 @@ TEST(BeastCapsRemoteID, RefusesODIDBytesADecoderCouldNotBound) {
 TEST(BeastCapsSettings, NoReadsbeeProtocol) {
     typedef SettingsManager S;
     for (uint16_t p = 0; p < S::kNumProtocols; p++) EXPECT_STRNE(S::kReportingProtocolStrs[p], "READSBEE");
-    EXPECT_EQ(S::kNumProtocols, 13);
-    // A stored 13 (READSBEE on unreleased t1069 builds) is out of range and sanitized.
+    EXPECT_EQ(S::kNumProtocols, 14);
+    EXPECT_EQ(S::kAirgrep, 13);
+    // AIRGREP is a serial protocol, so a feed using it is sanitized.
     SettingsManager manager;
     manager.settings.feed_protocols[1] = static_cast<S::ReportingProtocol>(13);
     EXPECT_TRUE(manager.Sanitize());

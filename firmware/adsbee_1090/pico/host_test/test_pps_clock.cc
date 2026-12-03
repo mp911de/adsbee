@@ -276,3 +276,50 @@ TEST(PPSClock, AnchorIsTheFitsEdge) {
     EXPECT_EQ(utc, kUnixStart + 39);
     EXPECT_LE(ns, 21u);
 }
+
+TEST(DevicePPSClock, AnchorsToLabeledEdge) {
+    DevicePPSClock clock;
+    clock.Label(1000000, 1085000, 1700000005000);
+    uint64_t utc_ms = 0;
+    ASSERT_TRUE(clock.GetUTCUnixMs(1250000, utc_ms));
+    EXPECT_EQ(utc_ms, 1700000005250u);
+}
+
+TEST(DevicePPSClock, RejectsLateLabel) {
+    DevicePPSClock clock;
+    clock.Label(1000000, 1000000 + DevicePPSClock::kMaxLabelDelayUs, 1700000005000);
+    uint64_t utc_ms = 42;
+    EXPECT_FALSE(clock.GetUTCUnixMs(1600000, utc_ms));
+    EXPECT_EQ(utc_ms, 42u);
+}
+
+TEST(DevicePPSClock, RejectsFractionalSecond) {
+    DevicePPSClock clock;
+    clock.Label(1000000, 1085000, 1700000005200);
+    uint64_t utc_ms;
+    EXPECT_FALSE(clock.GetUTCUnixMs(1100000, utc_ms));
+}
+
+TEST(DevicePPSClock, ExpiresAfterHoldover) {
+    DevicePPSClock clock;
+    clock.Label(1000000, 1085000, 1700000005000);
+    uint64_t utc_ms;
+    EXPECT_TRUE(clock.GetUTCUnixMs(1000000 + DevicePPSClock::kHoldoverUs - 1, utc_ms));
+    EXPECT_FALSE(clock.GetUTCUnixMs(1000000 + DevicePPSClock::kHoldoverUs, utc_ms));
+}
+
+TEST(DevicePPSClock, InvalidateDropsAnchor) {
+    DevicePPSClock clock;
+    clock.Label(1000000, 1085000, 1700000005000);
+    clock.Invalidate();
+    uint64_t utc_ms;
+    EXPECT_FALSE(clock.GetUTCUnixMs(1100000, utc_ms));
+}
+
+TEST(DevicePPSClock, HandlesTimerWrap) {
+    DevicePPSClock clock;
+    clock.Label(0xFFFF0000u, 0xFFFF0000u + 85000, 1700000005000);
+    uint64_t utc_ms = 0;
+    ASSERT_TRUE(clock.GetUTCUnixMs(0xFFFF0000u + 250000, utc_ms));
+    EXPECT_EQ(utc_ms, 1700000005250u);
+}

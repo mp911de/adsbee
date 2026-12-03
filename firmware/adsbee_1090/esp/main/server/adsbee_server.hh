@@ -6,6 +6,8 @@
 #include "broadcast_ring.hh"
 #include "composite_array.hh"
 #include "data_structures.hh"
+#include "flarm_reports.hh"
+#include "freertos/semphr.h"
 #include "esp_http_server.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
@@ -115,6 +117,8 @@ class ADSBeeServer {
         }
     }
 
+    bool ReceiveFlarmTargets(const uint8_t* bytes, size_t length, size_t offset);
+
     bool Init();
     bool Update();
 
@@ -167,6 +171,8 @@ class ADSBeeServer {
     AircraftDictionary::Metrics rp2040_aircraft_dictionary_metrics;
 
    private:
+    FlarmSnapshotReceiver flarm_receiver_;
+    FlarmReports flarm_reports_;
     struct WSClientInfo {
         bool in_use = false;
         int client_fd = 0;
@@ -246,6 +252,7 @@ class ADSBeeServer {
     uint32_t aircraft_json_uids_[kAircraftDictionaryMaxNumAircraft];
     uint16_t aircraft_json_num_uids_ = 0;
     uint16_t aircraft_json_next_uid_ = 0;
+    bool AircraftJSONListDone() const;
     uint32_t last_rp2040_metrics_timestamp_ms_ = 0;
     uint32_t last_http_session_sweep_timestamp_ms_ = 0;
 };

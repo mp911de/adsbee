@@ -2,6 +2,7 @@
 
 #include <new>  // For placement new.
 
+#include "comms.hh"
 #include "bsp.hh"            // For BSP::GNSSModuleType.
 #include "gnss_receiver.hh"  // Base type used by the `gnss` reference.
 
@@ -108,6 +109,7 @@ inline bool ConfigureGNSSReceiver(bool enabled, BSP::GNSSModuleType type) {
         DestroyGNSSReceiver();
     }
     gnss = MakeGNSSReceiver(type);
+    if (type == BSP::kGNSSModuleNone) comms_manager.InitGNSSUART();
     if (!enabled) {
         gnss->SetEnable(false);
         gnss_enabled = false;

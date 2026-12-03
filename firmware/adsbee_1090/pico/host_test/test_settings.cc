@@ -360,6 +360,44 @@ TEST(SettingsMigration, V15ToCurrentPreservesAllFieldsAndAddsEmptyWiFiNetworks) 
     }
 }
 
+TEST(SettingsManager, AirgrepIsSerialOnlyAndDiagnosticsDefaultsOff) {
+    settings_manager.settings = SettingsManager::Settings();
+    auto& s = settings_manager.settings;
+    EXPECT_FALSE(s.gnss_diagnostics);
+    s.reporting_protocols[SettingsManager::kCommsUART] = SettingsManager::kAirgrep;
+    s.feed_protocols[0] = SettingsManager::kAirgrep;
+    settings_manager.Sanitize();
+    EXPECT_EQ(s.reporting_protocols[SettingsManager::kCommsUART], SettingsManager::kAirgrep);
+    EXPECT_EQ(s.feed_protocols[0], SettingsManager::kNoReports);
+}
+
+TEST(SettingsMigration, V17PreservesSettingsAndDoesNotInterpretOldPaddingAsDiagnostics) {
+    settings_v17::Settings old{};
+    old.settings_version = 17;
+    old.gnss_enabled = true;
+    old.gnss_receiver_type = SettingsManager::kGNSSReceiverUBXMIA;
+    old.reporting_protocols[1] = SettingsManager::kCSBee;
+    old.baud_rates[2] = 38400;
+    strcpy(old.wifi_sta_extra_networks[1].ssid, "second-network");
+    strcpy(old.wifi_sta_extra_networks[1].password, "preserve-this");
+    uint8_t blob[sizeof(old)];
+    memcpy(blob, &old, sizeof(old));
+    blob[265] = 0xFF;
+    SettingsManager::Settings out;
+    ASSERT_TRUE(SettingsMigrator::Migrate(blob, sizeof(blob), 17, out));
+    EXPECT_FALSE(out.gnss_diagnostics);
+    EXPECT_TRUE(out.gnss_enabled);
+    EXPECT_EQ(out.baud_rates[2], 38400u);
+    EXPECT_STREQ(out.wifi_sta_extra_networks[1].ssid, "second-network");
+    EXPECT_STREQ(out.wifi_sta_extra_networks[1].password, "preserve-this");
+    EXPECT_EQ(out.settings_version, kSettingsVersion);
+    EXPECT_EQ(out.gnss_antenna, SettingsManager::kGNSSAntennaUnknown);
+    EXPECT_EQ(out.gnss_receiver_type, SettingsManager::kGNSSReceiverUBXMIA);
+    EXPECT_EQ(out.reporting_protocols[1], SettingsManager::kCSBee);
+    EXPECT_EQ(out.log_level, SettingsManager::LogLevel::kSilent);
+    EXPECT_FALSE(SettingsMigrator::Migrate(blob, sizeof(blob) - 1, 17, out));
+}
+
 TEST(SettingsMigration, V17ToV18KeepsWiFiNetworksAndLeavesAutoUpdateOff) {
     settings_v15::Settings v15;
     PopulateV15(v15);
@@ -511,6 +549,37 @@ TEST(Settings, AltitudeFilterDefaultsOffAndRoundTrips) {
         EXPECT_EQ(manager.settings.filter_altitude_a_ft, 0);
         EXPECT_EQ(manager.settings.filter_altitude_b_ft, 10000);
     }
+}
+
+TEST(SettingsMigration, V19ToV20ShiftsLogLevelAndDefaultsGNSSAntenna) {
+    settings_v19::Settings v19{};
+    v19.settings_version = 19;
+    v19.gnss_enabled = true;
+    v19.gnss_notify = true;
+    v19.log_level = SettingsManager::LogLevel::kInfo;
+    v19.reporting_protocols[1] = SettingsManager::kCSBee;
+    v19.baud_rates[2] = 38400;
+    v19.feed_transports[3] = SettingsManager::kFeedTransportUDP;
+    v19.swarm_enabled = true;
+    strcpy(v19.swarm_token, "token");
+    strcpy(v19.ntp_server, "time.example");
+    uint8_t blob[sizeof(v19)];
+    memcpy(blob, &v19, sizeof(v19));
+    SettingsManager::Settings out;
+    ASSERT_TRUE(SettingsMigrator::Migrate(blob, sizeof(blob), 19, out));
+    EXPECT_EQ(out.settings_version, kSettingsVersion);
+    EXPECT_TRUE(out.gnss_enabled);
+    EXPECT_TRUE(out.gnss_notify);
+    EXPECT_FALSE(out.gnss_diagnostics);
+    EXPECT_EQ(out.gnss_antenna, SettingsManager::kGNSSAntennaUnknown);
+    EXPECT_EQ(out.log_level, SettingsManager::LogLevel::kInfo);
+    EXPECT_EQ(out.reporting_protocols[1], SettingsManager::kCSBee);
+    EXPECT_EQ(out.baud_rates[2], 38400u);
+    EXPECT_EQ(out.feed_transports[3], SettingsManager::kFeedTransportUDP);
+    EXPECT_TRUE(out.swarm_enabled);
+    EXPECT_STREQ(out.swarm_token, "token");
+    EXPECT_STREQ(out.ntp_server, "time.example");
+    EXPECT_FALSE(SettingsMigrator::Migrate(blob, sizeof(blob) - 1, 19, out));
 }
 
 TEST(SettingsMigration, V18ToCurrentKeepsFeedsOnTCP) {
@@ -1492,6 +1561,34 @@ TEST(SettingsMigration, V19ToCurrentKeepsEverythingAndUsesDHCP) {
     EXPECT_FALSE(SettingsMigrator::Migrate(blob, sizeof(settings_v19::Settings) - 1, 19, out));
 }
 
+TEST(SettingsMigration, V20AmbiguousSerialSettingsUseReleasedLayout) {
+    settings_v20::Settings stored{};
+    stored.log_level = SettingsManager::kInfo;
+    stored.reporting_protocols[0] = SettingsManager::kBeast;
+    stored.reporting_protocols[1] = SettingsManager::kMAVLINK2;
+    SettingsManager::Settings out;
+    ASSERT_TRUE(SettingsMigrator::Migrate(reinterpret_cast<const uint8_t*>(&stored), sizeof(stored), 20, out));
+    EXPECT_EQ(out.log_level, SettingsManager::kInfo);
+    EXPECT_EQ(out.reporting_protocols[0], SettingsManager::kBeast);
+    EXPECT_EQ(out.reporting_protocols[1], SettingsManager::kMAVLINK2);
+    EXPECT_EQ(out.gnss_antenna, SettingsManager::kGNSSAntennaUnknown);
+}
+
+TEST(SettingsMigration, V20AirgrepSerialProtocolIdentifiesFlarmLayout) {
+    SettingsManager::Settings stored;
+    stored.settings_version = 20;
+    stored.gnss_diagnostics = true;
+    stored.gnss_antenna = SettingsManager::kGNSSAntennaActive;
+    stored.log_level = SettingsManager::kInfo;
+    stored.reporting_protocols[1] = SettingsManager::kAirgrep;
+    SettingsManager::Settings out;
+    ASSERT_TRUE(SettingsMigrator::Migrate(reinterpret_cast<const uint8_t*>(&stored), sizeof(stored), 20, out));
+    EXPECT_TRUE(out.gnss_diagnostics);
+    EXPECT_EQ(out.gnss_antenna, SettingsManager::kGNSSAntennaActive);
+    EXPECT_EQ(out.log_level, SettingsManager::kInfo);
+    EXPECT_EQ(out.reporting_protocols[1], SettingsManager::kAirgrep);
+}
+
 TEST(SettingsMigration, V20ToCurrentKeepsEverythingAndLeavesBLEOutputOff) {
     // A v20 blob as 0.10.0-rc1 wrote it, with static IPs and the tail padding byte as erased flash.
     static SettingsManager::Settings v20;
@@ -1517,6 +1614,13 @@ TEST(SettingsMigration, V20ToCurrentKeepsEverythingAndLeavesBLEOutputOff) {
     uint8_t blob[sizeof(SettingsManager::Settings)];
     memcpy(blob, &v20, sizeof(blob));
     blob[offsetof(SettingsManager::Settings, ble_output_mode)] = 0xFF;
+    settings_v20::Settings stored;
+    memcpy(&stored, blob, sizeof(stored));
+    stored.log_level = SettingsManager::kInfo;
+    stored.reporting_protocols[0] = SettingsManager::kGDL90;
+    stored.reporting_protocols[1] = SettingsManager::kCSBee;
+    stored.reporting_protocols[2] = SettingsManager::kNoReports;
+    memcpy(blob, &stored, sizeof(stored));
     // v20 stored the receiver position in float degrees.
     settings_v20::RxPosition rx = {};
     rx.source = SettingsManager::RxPosition::kPositionSourceFixed;
@@ -1543,7 +1647,13 @@ TEST(SettingsMigration, V20ToCurrentKeepsEverythingAndLeavesBLEOutputOff) {
     const size_t lat_lon_end = rx_offset + offsetof(settings_v20::RxPosition, gnss_altitude_ft);
     const size_t v20_end = offsetof(settings_v20::Settings, wifi_sta_ipv6) + sizeof(settings_v20::IPv6Config);
     const uint8_t* out_bytes = reinterpret_cast<const uint8_t*>(&out);
-    EXPECT_EQ(memcmp(out_bytes + 4, blob + 4, lat_lon_offset - 4), 0);
+    const size_t baud_offset = offsetof(settings_v20::Settings, baud_rates);
+    EXPECT_EQ(memcmp(out_bytes + 4, blob + 4, offsetof(settings_v20::Settings, gnss_notify) + 1 - 4), 0);
+    EXPECT_EQ(out.log_level, SettingsManager::kInfo);
+    EXPECT_EQ(out.reporting_protocols[0], SettingsManager::kGDL90);
+    EXPECT_EQ(out.reporting_protocols[1], SettingsManager::kCSBee);
+    EXPECT_EQ(out.reporting_protocols[2], SettingsManager::kNoReports);
+    EXPECT_EQ(memcmp(out_bytes + baud_offset, blob + baud_offset, lat_lon_offset - baud_offset), 0);
     EXPECT_EQ(memcmp(out_bytes + lat_lon_end, blob + lat_lon_end, v20_end - lat_lon_end), 0);
     EXPECT_EQ(out.rx_position.icao_address, 0xBEE001u);
     EXPECT_FLOAT_EQ(out.rx_position.heading_deg, 271.5f);

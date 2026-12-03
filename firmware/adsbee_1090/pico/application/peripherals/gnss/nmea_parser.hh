@@ -56,15 +56,22 @@ class NMEAParser {
         int32_t speed_kts = 0;          // Speed over ground, knots.
         uint8_t num_satellites = 0;     // Satellites used in the GGA fix.
         uint8_t fix_quality = 0;        // GGA fix quality (0 = no fix, 1 = GPS, 2 = DGPS, ...).
-        bool utc_time_valid = false;    // True when a valid NMEA UTC time has been parsed.
-        uint8_t utc_hour = 0;
-        uint8_t utc_minute = 0;
-        uint8_t utc_second = 0;
-        uint16_t utc_millisecond = 0;
+        float hdop = -1.0f;             // GGA horizontal dilution of precision, -1 when not reported.
         uint32_t last_update_timestamp_ms = 0;  // Caller-supplied timestamp of last applied fix.
     };
 
+    static constexpr uint32_t kUTCStaleTimeoutMs = 5000;
+
     NMEAParser() = default;
+
+    // Extrapolate a recent dated RMC sample, independently of GGA time and position freshness.
+    bool GetUTCUnixMs(uint32_t now_ms, uint64_t& utc_unix_ms) const;
+    void InvalidateUTC() { utc_valid_ = false; }
+    // UTC of the last RMC, without extrapolation.
+    bool GetLastUTCUnixMs(uint64_t& utc_unix_ms) const {
+        utc_unix_ms = utc_unix_ms_;
+        return utc_valid_;
+    }
 
     /**
      * Feed a single received byte into the parser.
@@ -90,7 +97,7 @@ class NMEAParser {
      * @retval True if that RMC reported a fix (status A) with a date, on a whole second below 60.
      */
     bool GetRMCUnixSeconds(uint64_t& unix_seconds) const {
-        unix_seconds = rmc_unix_seconds_;
+        unix_seconds = utc_unix_ms_ / 1000;
         return rmc_time_valid_;
     }
 
@@ -117,7 +124,9 @@ class NMEAParser {
 
     GNSSFix fix_;
     uint32_t timestamp_ms_ = 0;
+    bool utc_valid_ = false;
+    uint64_t utc_unix_ms_ = 0;
+    uint32_t utc_update_timestamp_ms_ = 0;
     bool rmc_time_valid_ = false;
     bool rmc_leap_second_ = false;
-    uint64_t rmc_unix_seconds_ = 0;
 };

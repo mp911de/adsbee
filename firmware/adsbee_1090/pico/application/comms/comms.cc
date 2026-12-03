@@ -5,13 +5,12 @@
 
 #include "cpu_utils.hh"
 #include "esp32.hh"
-#include "gnss_receiver.hh"
+#include "airgrep_gnss_frame.hh"
+#include "gnss_interface.hh"
 #include "hardware/irq.h"
 #include "pico/printf.h"  // For vfctprintf.
 #include "pico/stdlib.h"
 #include "spi_coprocessor.hh"
-
-extern GNSSReceiver* gnss;  // The selected GNSS receiver (gnss_interface.hh).
 
 static const CommsManager::ReportSink kReportingSinks[] = {SettingsManager::SerialInterface::kConsole,
                                                            SettingsManager::SerialInterface::kCommsUART,
@@ -34,8 +33,19 @@ bool CommsManager::Init() {
     gpio_set_function(config_.comms_uart_rx_pin, GPIO_FUNC_UART);
     uart_set_translate_crlf(config_.comms_uart_handle, false);
     uart_init(config_.comms_uart_handle, SettingsManager::Settings::kDefaultCommsUARTBaudrate);
+    uart_set_format(config_.comms_uart_handle, 8, 1, ADSBEE_COMMS_UART_PARITY);
+    uart_set_hw_flow(config_.comms_uart_handle, false, false);
+    if constexpr (ADSBEE_COMMS_UART_CONSOLE) {
+        queue_init(&comms_uart_rx_queue_, sizeof(uint16_t), 2048);
+        uart_set_irq_enables(config_.comms_uart_handle, true, false);
+    }
 
-    InitGNSSUART();
+    // The saved receiver type is not loaded yet. Its driver claims TX once power is ready.
+    gpio_init(config_.gnss_uart_tx_pin);
+    gpio_disable_pulls(config_.gnss_uart_tx_pin);
+    gpio_set_function(config_.gnss_uart_rx_pin, GPIO_FUNC_UART);
+    uart_set_translate_crlf(config_.gnss_uart_handle, false);
+    uart_init(config_.gnss_uart_handle, SettingsManager::Settings::kDefaultGNSSUARTBaudrate);
 
     for (UARTTx& uart : uart_tx_) {
         // TX interrupt when the FIFO drops to 4 bytes, so each one refills most of it.
@@ -55,6 +65,14 @@ bool CommsManager::Init() {
     return true;
 }
 
+void CommsManager::HandleCommsUARTIRQ() {
+    while (uart_is_readable(config_.comms_uart_handle)) {
+        uint16_t value = uart_get_hw(config_.comms_uart_handle)->dr;
+        if (comms_uart_rx_overflow_) value |= UART_UARTDR_OE_BITS;
+        comms_uart_rx_overflow_ = !queue_try_add(&comms_uart_rx_queue_, &value);
+    }
+}
+
 void CommsManager::InitGNSSUART() {
     gpio_set_function(config_.gnss_uart_tx_pin, GPIO_FUNC_UART);
     gpio_set_function(config_.gnss_uart_rx_pin, GPIO_FUNC_UART);
@@ -65,6 +83,10 @@ void CommsManager::InitGNSSUART() {
 bool CommsManager::Update() {
     UpdateAT();
     UpdateNetworkConsole();
+    UpdateGNSSDiagnostics();
+#ifdef AIRGREP
+    UpdateGNSSReport();
+#endif
 
     uint32_t timestamp_ms = get_time_since_boot_ms();
     if (timestamp_ms - last_raw_report_check_timestamp_ms_ > kRawReportingCheckIntervalMs) {
@@ -96,6 +118,52 @@ bool CommsManager::Update() {
 
     return true;
 }
+
+void CommsManager::UpdateGNSSDiagnostics() {
+    if (at_command_active_ || !gnss || !gnss->IsActive()) return;
+    auto* telemetry = gnss->Telemetry();
+    if (!telemetry) return;
+    telemetry->SetEnabled(settings_manager.settings.gnss_diagnostics);
+    ReportSink sinks[kNumReportingSinks];
+    uint16_t count = 0;
+    for (auto sink : kReportingSinks) {
+        if (settings_manager.settings.reporting_protocols[sink] == SettingsManager::kAirgrep) sinks[count++] = sink;
+    }
+    if (count == 0) return;
+    char frame[M10Telemetry::kFrameMaxLen + 1];
+    size_t length = telemetry->NextFrame(frame, sizeof(frame));
+    if (!length) return;
+    bool sent = true;
+    for (uint16_t i = 0; i < count; ++i) sent &= SendBuf(sinks[i], frame, length);
+    if (!sent) telemetry->DropActive();
+}
+
+#ifdef AIRGREP
+void CommsManager::UpdateGNSSReport() {
+    uint32_t now_ms = get_time_since_boot_ms();
+    if (at_command_active_ || !gnss || now_ms - last_gnss_report_timestamp_ms_ < kGNSSReportIntervalMs) return;
+    last_gnss_report_timestamp_ms_ = now_ms;
+    AirgrepGnssFrame report{.fix = gnss->fix(), .fix_valid = gnss->HasValidFix()};
+    report.epoch_valid = gnss->GetUTCUnixMs(report.epoch_ms);
+    if (UbloxMAXM10* m10 = gnss->M10()) {
+        if (m10->rf().IsFresh(now_ms)) report.rf = &m10->rf().value;
+        if (m10->satellites().IsFresh(now_ms)) report.satellites = &m10->satellites().value;
+        if (m10->sbas().IsFresh(now_ms)) report.sbas = &m10->sbas().value;
+        report.module = m10->version().module;
+        report.software = m10->version().software;
+        report.hardware = m10->version().hardware;
+        report.bbr_ok = m10->sbas_known_configured();
+    }
+    char frame[AirgrepGnssFrame::kFrameMaxLen + 1];
+    size_t length = report.Format(frame, sizeof(frame));
+    if (!length) return;
+    for (auto sink : kReportingSinks) {
+        if (settings_manager.settings.reporting_protocols[sink] == SettingsManager::kAirgrep) {
+            SendBuf(sink, frame, length);
+        }
+    }
+}
+#endif
 
 bool CommsManager::ForceFlushRawPackets() {
     for (uint16_t i = 0; i < kMaxForceFlushIterations; i++) {
@@ -166,13 +234,15 @@ bool CommsManager::UpdateNetworkConsole(bool force) {
 int CommsManager::console_printf(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    int res = iface_vprintf(SettingsManager::SerialInterface::kConsole, format, args);
+    int res = iface_vprintf(at_command_active_ ? ATReplyInterface() : SettingsManager::kConsole, format, args);
     va_end(args);
     return res;
 }
 
 int CommsManager::console_level_printf(SettingsManager::LogLevel level, const char* format, ...) {
     if (settings_manager.settings.log_level < level) return 0;
+    // Errors always print.
+    if (level != SettingsManager::LogLevel::kErrors && !log_categories_.Passes(format)) return 0;
     va_list args;
     va_start(args, format);
     int res = iface_vprintf(SettingsManager::SerialInterface::kConsole, format, args);
@@ -251,6 +321,8 @@ void CommsManager::OnUARTIRQ() {
     }
     if (irq_num == UART_IRQ_NUM(comms_manager.config_.gnss_uart_handle)) {
         GNSSReceiver::RxIRQHandler();
+    } else if constexpr (ADSBEE_COMMS_UART_CONSOLE) {
+        comms_manager.HandleCommsUARTIRQ();
     }
 }
 
@@ -350,11 +422,17 @@ bool CommsManager::iface_write(SettingsManager::SerialInterface iface, const cha
 bool CommsManager::iface_getc(SettingsManager::SerialInterface iface, char& c) {
     switch (iface) {
         case SettingsManager::kCommsUART:
-            if (uart_is_readable_within_us(config_.comms_uart_handle, config_.uart_timeout_us)) {
-                c = uart_getc(config_.comms_uart_handle);
-                return true;
+            {
+                if constexpr (!ADSBEE_COMMS_UART_CONSOLE) {
+                    if (!uart_is_readable_within_us(config_.comms_uart_handle, config_.uart_timeout_us)) return false;
+                    c = uart_getc(config_.comms_uart_handle);
+                    return true;
+                }
+                uint16_t value;
+                if (!queue_try_remove(&comms_uart_rx_queue_, &value)) return false;
+                c = static_cast<char>(value);
+                return (value & 0xF00) == 0;
             }
-            return false;  // No chars to read.
             break;
         case SettingsManager::kGNSSUART:
             if (uart_is_readable_within_us(config_.gnss_uart_handle, config_.uart_timeout_us)) {

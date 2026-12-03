@@ -1,3 +1,4 @@
+enable_testing()
 add_executable(host_test main.cc)
 add_executable(host_test_fpu main.cc)
 
@@ -94,6 +95,8 @@ foreach(_test_tgt IN ITEMS host_test host_test_fpu)
         ${CMAKE_SOURCE_DIR}/application/peripherals/gnss/ublox_max_m10_diagnostics.cc
         test_m10_telemetry.cc
         ${CMAKE_SOURCE_DIR}/application/peripherals/gnss/ublox_max_m10_telemetry.cc
+        test_airgrep_gnss_frame.cc
+        ${CMAKE_SOURCE_DIR}/application/peripherals/gnss/airgrep_gnss_frame.cc
         test_flarm.cc
         ${CMAKE_SOURCE_DIR}/application/peripherals/gnss/nmea_parser.cc
         test_platform.cc
@@ -113,6 +116,7 @@ foreach(_test_tgt IN ITEMS host_test host_test_fpu)
         test_spi_coprocessor.cc
         test_spi_link_gate.cc
         test_at_console_guard.cc
+        test_at_console_input.cc
         test_auto_update.cc
         test_wifi_network_selector.cc
         test_feed_datagram.cc
@@ -120,6 +124,7 @@ foreach(_test_tgt IN ITEMS host_test host_test_fpu)
         test_swarm.cc
         test_feed_send_buffer.cc
         test_feed_receiver_id.cc
+        test_log_category_filter.cc
         test_log_message.cc
         test_squitter_packets.cc
         test_transponder_packet.cc
@@ -149,13 +154,21 @@ foreach(_test_tgt IN ITEMS host_test host_test_fpu)
     )
 endforeach()
 
+# Shared JSON must compile for products with no FLARM include path.
+add_library(aircraftjson_header_check OBJECT test_aircraftjson_header.cc)
+get_target_property(json_header_includes host_test INCLUDE_DIRECTORIES)
+list(FILTER json_header_includes EXCLUDE REGEX "/flarm(/|$)")
+target_include_directories(aircraftjson_header_check PRIVATE ${json_header_includes})
+target_compile_definitions(aircraftjson_header_check PRIVATE ON_HOST)
+
 add_subdirectory(uat)
 
 # Make test runnable with "make test".
-enable_testing()
+add_test(NAME build_profiles COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/profiles/test_profiles.py)
 
 include(GoogleTest)
 foreach(_test_tgt IN ITEMS host_test host_test_fpu)
+    add_dependencies(${_test_tgt} aircraftjson_header_check)
     gtest_discover_tests(${_test_tgt}
         TEST_PREFIX "${_test_tgt}."
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -164,3 +177,14 @@ foreach(_test_tgt IN ITEMS host_test host_test_fpu)
             DISCOVERY_TIMEOUT 10
     )
 endforeach()
+# Compile both translation units with the same real host mutex layout.
+add_executable(flarm_snapshot_concurrency_test test_flarm_snapshot_concurrency.cc
+    ${ADSBEE_COMMON_DIR}/flarm/flarm_snapshot.cpp)
+target_include_directories(flarm_snapshot_concurrency_test PRIVATE
+    ${ADSBEE_COMMON_DIR}/flarm ${ADSBEE_COMMON_DIR}/utils ${ADSBEE_MODULES_DIR}/googletest/googletest/include)
+target_compile_options(flarm_snapshot_concurrency_test PRIVATE
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/mocks/flarm_test_mutex.hh)
+target_link_libraries(flarm_snapshot_concurrency_test PRIVATE libgtest Threads::Threads)
+add_dependencies(host_test flarm_snapshot_concurrency_test)
+add_dependencies(host_test_fpu flarm_snapshot_concurrency_test)
+gtest_discover_tests(flarm_snapshot_concurrency_test TEST_PREFIX "flarm_concurrency.")

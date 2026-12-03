@@ -135,6 +135,9 @@ static T (&ReportScratch()) [N] {
 
 bool CommsManager::UpdateReporting(const ReportSinkInfo* sinks, uint16_t num_sinks,
                                    const CompositeArray::RawPackets* packets_to_report, bool report_locally_decoded) {
+#ifdef ON_PICO
+    if (at_command_active_) return true;
+#endif
     bool ret = true;
     uint32_t timestamp_ms = get_time_since_boot_ms();
 
@@ -173,6 +176,9 @@ bool CommsManager::UpdateReporting(const ReportSinkInfo* sinks, uint16_t num_sin
             case SettingsManager::kBeastNoUATUplink:
                 break;  // ReportBeast picks its sinks from the descriptors.
             case SettingsManager::kCSBee:
+#ifndef ON_TI
+            case SettingsManager::kAirgrep:
+#endif
                 csbee_sinks[num_csbee_sinks++] = sinks[i].sink;
                 break;
             case SettingsManager::kMAVLINK1:
@@ -293,6 +299,9 @@ bool CommsManager::UpdateReporting(const ReportSinkInfo* sinks, uint16_t num_sin
 
         // Activate rounds for protocols that currently have sinks.
         csbee_round_active_ = (num_csbee_sinks > 0);
+#if defined(ADSBEE_SUBGHZ_PROTOCOL_FLARM) && ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+        adsbee.flarm_traffic.BeginReport(get_time_since_boot_ms());
+#endif
         mavlink1_round_active_ = (num_mavlink1_sinks > 0);
         mavlink2_round_active_ = (num_mavlink2_sinks > 0);
         gdl90_round_active_ = (num_gdl90_all_sinks > 0);
@@ -675,6 +684,21 @@ bool CommsManager::ReportCSBee(ReportSink* sinks, uint16_t num_sinks) {
 
         ret &= SendBufToSinks(sinks, num_sinks, message, message_len_bytes, csbee_tally, 1, uid);
     }
+#if defined(ADSBEE_SUBGHZ_PROTOCOL_FLARM) && ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+    // Local FLARM targets follow the aircraft on the same sinks.
+    while (true) {
+        if (get_time_since_boot_ms() - chunk_start_ms >= kCSBeeChunkBudgetMs) return ret;
+        char message[kCSBeeMessageStrMaxLen];
+        int message_len_bytes = adsbee.flarm_traffic.NextReport(message, sizeof(message), get_time_since_boot_ms());
+        if (message_len_bytes == 0) break;
+        if (message_len_bytes < 0) {
+            csbee_tally.num_build_failures++;
+            ret = false;
+            continue;
+        }
+        ret &= SendBufToSinks(sinks, num_sinks, message, message_len_bytes, csbee_tally);
+    }
+#endif
 
     // All UIDs in the snapshot have been processed — send the statistics footer.
     char stats_message[kCSBeeMessageStrMaxLen];
@@ -812,26 +836,22 @@ bool CommsManager::ReportGDL90(ReportSink* sinks, uint16_t num_sinks) {
         // Receiver position is owned by the RP2040. On the ESP32 it arrives in the composite
         // device status alongside the position-available flag.
 #ifdef ON_ESP32
-        const SettingsManager::RxPosition& rx_position = object_dictionary.composite_device_status.rp2040.rx_position;
-        bool rx_position_available = object_dictionary.composite_device_status.rp2040.rx_position_available;
-        bool gnss_utc_time_valid = object_dictionary.composite_device_status.rp2040.gnss_utc_time_valid;
-        const ObjectDictionary::RP2040DeviceStatus& rp2040_status = object_dictionary.composite_device_status.rp2040;
-        uint32_t utc_sec_of_day =
-            (rp2040_status.gnss_utc_hour * 60u + rp2040_status.gnss_utc_minute) * 60u + rp2040_status.gnss_utc_second;
-        bool gnss_geoid_separation_valid = object_dictionary.composite_device_status.rp2040.gnss_geoid_separation_valid;
-        int32_t gnss_geoid_separation_cm = object_dictionary.composite_device_status.rp2040.gnss_geoid_separation_cm;
-        bool gnss_altitude_std_dev_valid = object_dictionary.composite_device_status.rp2040.gnss_altitude_std_dev_valid;
-        int32_t gnss_altitude_std_dev_cm = object_dictionary.composite_device_status.rp2040.gnss_altitude_std_dev_cm;
+        const ObjectDictionary::RP2040DeviceStatus rp2040_status = object_dictionary.CurrentRP2040Status();
+        const SettingsManager::RxPosition& rx_position = rp2040_status.rx_position;
+        bool rx_position_available = rp2040_status.rx_position_available;
+        bool gnss_utc_time_valid = rp2040_status.gnss_utc_time_valid;
+        uint64_t utc_unix_ms = rp2040_status.gnss_utc_unix_ms;
+        const Ownship::Snapshot& ownship_snapshot = rp2040_status.ownship;
+        bool gnss_geoid_separation_valid = rp2040_status.gnss_geoid_separation_valid;
+        int32_t gnss_geoid_separation_cm = rp2040_status.gnss_geoid_separation_cm;
+        bool gnss_altitude_std_dev_valid = rp2040_status.gnss_altitude_std_dev_valid;
+        int32_t gnss_altitude_std_dev_cm = rp2040_status.gnss_altitude_std_dev_cm;
 #else
         const SettingsManager::RxPosition& rx_position = adsbee.rx_position;
         bool rx_position_available = adsbee.rx_position_available;
-        bool gnss_utc_time_valid = gnss != nullptr && gnss->fix().utc_time_valid;
-        uint32_t utc_sec_of_day = 0;
-        if (gnss_utc_time_valid) {
-            const auto& fix = gnss->fix();
-            utc_sec_of_day = (fix.utc_hour * 60u + fix.utc_minute) * 60u + fix.utc_second +
-                             (get_time_since_boot_ms() - fix.last_update_timestamp_ms) / 1000;
-        }
+        uint64_t utc_unix_ms = 0;
+        bool gnss_utc_time_valid = gnss != nullptr && gnss->GetUTCUnixMs(utc_unix_ms);
+        Ownship::Snapshot ownship_snapshot = ownship.Get(get_time_since_boot_ms());
         bool gnss_geoid_separation_valid = gnss != nullptr && gnss->fix().geoid_separation_valid;
         int32_t gnss_geoid_separation_cm = gnss != nullptr ? gnss->fix().geoid_separation_cm : 0;
         int32_t gnss_altitude_std_dev_cm = 0;
@@ -840,16 +860,17 @@ bool CommsManager::ReportGDL90(ReportSink* sinks, uint16_t num_sinks) {
         // Build the ownship report up front: its validity also drives the heartbeat's GPS Position Valid flag.
         // Selecting RX_POSITION=GNSS routes the latest fresh GNSS fix populated by ADSBee::UpdateRxPosition().
         GDL90Reporter::GDL90TargetReportData ownship_data;
-        bool have_position = GDL90Reporter::BuildOwnshipReportData(ownship_data, rx_position, rx_position_available);
+        bool have_position =
+            GDL90Reporter::BuildOwnshipReportData(ownship_data, rx_position, rx_position_available, ownship_snapshot);
         gdl90_ownship_icao_ = AircraftDictionary::OwnshipICAOAddress(rx_position, rx_position_available);
 
         gdl90.gnss_position_valid = have_position;
         gdl90.utc_timing_is_valid = gnss_utc_time_valid;
         gdl90.maintenance_required = false;
 
-        // The heartbeat time stamp is UTC only when the UTC OK flag says so.
         msg_len = gdl90.WriteGDL90HeartbeatMessage(
-            buf, sizeof(buf), gnss_utc_time_valid ? utc_sec_of_day : get_time_since_boot_ms() / 1000,
+            buf, sizeof(buf),
+            GDL90Reporter::HeartbeatTimestamp(gnss_utc_time_valid, utc_unix_ms, get_time_since_boot_ms()),
             aircraft_dictionary.metrics.valid_squitter_frames +
                 aircraft_dictionary.metrics.valid_extended_squitter_frames +
                 aircraft_dictionary.metrics.valid_uat_adsb_frames,
@@ -861,6 +882,20 @@ bool CommsManager::ReportGDL90(ReportSink* sinks, uint16_t num_sinks) {
         } else {
             ret &= SendBufToSinks(sinks, num_sinks, (char*)buf, msg_len, gdl90_tally);
         }
+
+#ifndef ON_TI
+        char device_name[17] = "ADSBee ";
+        ObjectDictionary::FormatFirmwareVersion(device_name + 7, sizeof(device_name) - 7);
+        uint64_t serial = 0;
+        for (uint8_t byte : settings_manager.settings.feed_receiver_ids[0]) serial = (serial << 8) | byte;
+        msg_len = gdl90.WriteGDL90ForeFlightIDMessage(buf, sizeof(buf), serial, "ADSBee", device_name, true);
+        if (msg_len == 0) {
+            gdl90_tally.num_build_failures++;
+            ret = false;
+        } else {
+            ret &= SendBufToSinks(sinks, num_sinks, (char*)buf, msg_len, gdl90_tally);
+        }
+#endif
 
         msg_len = gdl90.WriteGDL90TargetReportMessage(buf, sizeof(buf), ownship_data, true);
         if (msg_len == 0) {
@@ -879,6 +914,15 @@ bool CommsManager::ReportGDL90(ReportSink* sinks, uint16_t num_sinks) {
                     ? GDL90Reporter::VFOMFromAltitudeStdDevCm(gnss_altitude_std_dev_cm)
                     : GDL90Reporter::GDL90OwnshipGeometricAltitudeData::kVFOMNotAvailable)) {
             msg_len = gdl90.WriteGDL90OwnshipGeometricAltitudeMessage(buf, sizeof(buf), geo_altitude_data);
+            if (msg_len == 0) {
+                gdl90_tally.num_build_failures++;
+                ret = false;
+            } else {
+                ret &= SendBufToSinks(sinks, num_sinks, (char*)buf, msg_len, gdl90_tally);
+            }
+        }
+        if (ownship_snapshot.ahrs_valid) {
+            msg_len = gdl90.WriteOwnshipAHRSMessage(buf, sizeof(buf), ownship_snapshot);
             if (msg_len == 0) {
                 gdl90_tally.num_build_failures++;
                 ret = false;
@@ -1004,12 +1048,10 @@ static ASTERIXReporter::Clock GetASTERIXClock() {
     if (network_time.GetUTC(network_utc_ms_of_day, network_local_ms)) {
         clock.SetUTC(network_utc_ms_of_day, network_local_ms, ASTERIXReporter::Clock::kSourceNetwork);
     }
-    // The RP2040 sends its status on every main loop pass, with UTC brought forward to the time it was sent.
-    const ObjectDictionary::RP2040DeviceStatus& rp2040 = object_dictionary.composite_device_status.rp2040;
+    const ObjectDictionary::RP2040DeviceStatus rp2040 = object_dictionary.CurrentRP2040Status();
     if (rp2040.gnss_utc_time_valid) {
-        clock.SetUTC(ASTERIXReporter::UTCMsOfDay(rp2040.gnss_utc_hour, rp2040.gnss_utc_minute, rp2040.gnss_utc_second,
-                                                 rp2040.gnss_utc_millisecond),
-                     get_time_since_boot_ms(), ASTERIXReporter::Clock::kSourceGNSS);
+        clock.SetUTC(ASTERIXReporter::UTCMsOfDay(rp2040.gnss_utc_unix_ms), get_time_since_boot_ms(),
+                     ASTERIXReporter::Clock::kSourceGNSS);
     }
 #elif !defined(ON_TI)
     // The ESP32 status is read on every main loop pass while the ESP32 is up.
@@ -1019,11 +1061,10 @@ static ASTERIXReporter::Clock GetASTERIXClock() {
         clock.SetUTC(esp32_ll.network_utc_ms_of_day, esp32_ll.network_utc_timestamp_ms,
                      ASTERIXReporter::Clock::kSourceNetwork);
     }
-    if (gnss != nullptr && gnss->fix().utc_time_valid) {
-        const NMEAParser::GNSSFix& fix = gnss->fix();
-        clock.SetUTC(
-            ASTERIXReporter::UTCMsOfDay(fix.utc_hour, fix.utc_minute, fix.utc_second, fix.utc_millisecond),
-            fix.last_update_timestamp_ms, ASTERIXReporter::Clock::kSourceGNSS);
+    uint64_t utc_unix_ms;
+    if (gnss != nullptr && gnss->GetUTCUnixMs(utc_unix_ms)) {
+        clock.SetUTC(ASTERIXReporter::UTCMsOfDay(utc_unix_ms), get_time_since_boot_ms(),
+                     ASTERIXReporter::Clock::kSourceGNSS);
     }
 #endif
     return clock;

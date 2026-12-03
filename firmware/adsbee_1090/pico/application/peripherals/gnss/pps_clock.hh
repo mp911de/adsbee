@@ -64,6 +64,7 @@ class PPSClock {
 
     // Forgets the points (the PPS stopped, GNSS was disabled).
     void Restart() {
+        last_num_edges_ = 0;
         num_points_ = 0;
         rate_error_ppb_ = 0;
         num_outliers_ = 0;
@@ -228,4 +229,31 @@ class PPSClock {
     uint32_t last_point_time_us_ = 0;
     uint32_t last_num_edges_ = 0;
     uint32_t max_label_delay_us_ = kMaxLabelDelayUs;
+};
+
+class DevicePPSClock {
+   public:
+    static constexpr uint32_t kMaxLabelDelayUs = 500000;
+    static constexpr uint32_t kHoldoverUs = 3000000;
+
+    void Label(uint32_t edge_us, uint32_t now_us, uint64_t utc_unix_ms) {
+        valid_ = utc_unix_ms % 1000 == 0 && now_us - edge_us < kMaxLabelDelayUs;
+        edge_us_ = edge_us;
+        utc_unix_ms_ = utc_unix_ms;
+    }
+
+    void Invalidate() { valid_ = false; }
+
+    // Leaves utc_unix_ms untouched without a recent anchor.
+    bool GetUTCUnixMs(uint32_t now_us, uint64_t& utc_unix_ms) const {
+        uint32_t elapsed_us = now_us - edge_us_;
+        if (!valid_ || elapsed_us >= kHoldoverUs) return false;
+        utc_unix_ms = utc_unix_ms_ + elapsed_us / 1000;
+        return true;
+    }
+
+   private:
+    bool valid_ = false;
+    uint32_t edge_us_ = 0;
+    uint64_t utc_unix_ms_ = 0;
 };

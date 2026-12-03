@@ -8,6 +8,9 @@
 #include "pico/stdlib.h"  // For gpio_* and tight_loop_contents() used by subclasses/impl.
 #include "settings.hh"
 
+class M10Telemetry;
+class UbloxMAXM10;
+
 /**
  * Abstract base class for a GNSS receiver that emits NMEA over UART.
  *
@@ -30,8 +33,7 @@ class GNSSReceiver {
     static constexpr uint32_t kVendorPowerOnDelayMs = 1000;
     static constexpr uint32_t kGenericPrePowerDelayMs = 100;
     static constexpr uint32_t kFixNotifyMinIntervalMs = 1000;
-    // If the vendor-specific init/liveness probe fails (e.g. the module is still warming up past
-    // ProbeLiveness()'s initial window), retry it periodically from Update() rather than leaving
+    // If the vendor-specific init/liveness probe fails (e.g. the module is still warming up), retry it periodically from Update() rather than leaving
     // healthy_ permanently false until the next reboot. Bounded by kMaxUnhealthyRetries so a
     // genuinely absent module doesn't stall the main loop indefinitely -- each retry costs up to
     // SendInitCommands()'s own worst-case blocking time (see UbloxMAXM10::kProbeRounds /
@@ -91,7 +93,8 @@ class GNSSReceiver {
     void ResumeAfterUartHandover();
 
     /**
-     * Enable or disable module power via the active-low enable pin. No-op if no enable pin.
+     * Enable or disable the receiver, switching power when an enable pin is connected.
+     * MAX-M10 TX stays disconnected until Update() completes its startup delay.
      */
     void SetEnable(bool enabled);
 
@@ -105,6 +108,9 @@ class GNSSReceiver {
      *         signal the application uses to decide whether GNSS position is usable.
      */
     bool HasValidFix() const;
+
+    // UTC from the last PPS edge when available, otherwise from RMC reception time.
+    bool GetUTCUnixMs(uint64_t& utc_unix_ms) const;
 
     /**
      * Altitude error estimate from the receiver's GST sentence, if one arrived recently with a valid fix.
@@ -121,8 +127,11 @@ class GNSSReceiver {
     /** @retval True while the GNSS interface is powered/enabled and should consume UART data. */
     bool IsActive() const { return active_; }
 
+    virtual M10Telemetry* Telemetry() { return nullptr; }
+    // The MAX-M10 driver when one is running, for module diagnostics. Other receivers return nullptr.
+    virtual UbloxMAXM10* M10() { return nullptr; }
     /** @retval Number of PPS rising edges observed since GNSS was last enabled or disabled. */
-    uint32_t pps_count() const { return pps_count_; }
+    uint32_t pps_count() const;
 
     // GNSS time on the MLAT counter, from the PPS edges (see PPSClock).
     const PPSClock& pps_clock() const { return pps_clock_; }
@@ -190,6 +199,7 @@ class GNSSReceiver {
      * receiver's link baud (GetLinkBaudrate()). Interrupt reception is enabled separately after final baud setup.
      */
     void ClaimUart();
+    void ParkTx();
 
     /** Start/stop interrupt-driven UART reception and reset the software RX ring buffer. */
     void EnableRxInterrupt();
@@ -210,11 +220,13 @@ class GNSSReceiver {
     /** Add one UART byte to the software ring, dropping it and counting an overflow if full. */
     void PushRxByte(char c);
 
-    // TEMPORARY debug hooks (remove with the rest of the GNSS debug instrumentation).
-    // DebugIngestByte: fed every received UART byte so a concrete receiver can passively sniff its
-    // binary protocol (e.g. ublox UBX) from the same stream the NMEA parser consumes.
-    // DebugDumpModuleStatus: prints the latest sniffed module diagnostics. Defaults no-op.
-    virtual void DebugIngestByte(char c) { (void)c; }
+    // Receives every UART byte so a concrete receiver can parse its binary protocol from the same
+    // stream the NMEA parser consumes.
+    virtual void IngestModuleByte(uint8_t byte, uint32_t now_ms) {}
+    // Forget partial frames and pending events when the byte stream is interrupted.
+    virtual void DiscardModuleStream() {}
+    // TEMPORARY debug hook (remove with the rest of the GNSS debug instrumentation): prints the
+    // latest module diagnostics. Defaults no-op.
     virtual void DebugDumpModuleStatus() {}
 
     GNSSReceiverConfig config_;
@@ -240,15 +252,15 @@ class GNSSReceiver {
     bool notify_pending_ = false;
     bool notify_has_emitted_ = false;
     uint32_t notify_last_timestamp_ms_ = 0;
-    bool pps_last_level_ = false;
     // Shared by all dynamically selected receiver instances and reset on every SetEnable() call.
     // Updated from the main loop, so no atomic access is required.
-    static inline uint32_t pps_count_ = 0;
+    uint32_t pps_start_count_ = 0;
     PPSClock pps_clock_;
-    // Shared by all receiver instances like pps_count_, so a receiver swap doesn't repeat a seq.
+    // Shared so a receiver swap doesn't repeat a sequence number.
     static inline uint8_t pps_time_seq_ = 0;
     static inline bool pps_time_step_ = false;
     static inline bool pps_restarted_ = true;  // The fit restarted since the last seq.
+    DevicePPSClock device_clock_;
 
     // Single-producer (UART ISR), single-consumer (main loop) ring buffer. Monotonic 16-bit indices
     // make all 2048 slots usable; unsigned subtraction remains valid across index wrap.

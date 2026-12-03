@@ -3,6 +3,7 @@
 // Get access to raw application binary for flashing.
 #include "adsbee.hh"  // Get access to subg radio for calling higher level interaction functions.
 #include "bin/binaries.c"
+#include "gnss_interface.hh"
 #include "cpu_utils.hh"
 #include "crc.hh"  // For IEEE 802.3 CRC32 calculation.
 #include "hal.hh"
@@ -118,6 +119,7 @@ bool CC1312::Update() {
     raw_packets_arriving_ = false;
     // Report a lost link once; reads fail fast and quietly while it stays down (see SPILinkGate).
     bool link_was_down = adsbee.subg_radio.IsLinkDown();
+    uint32_t previous_device_timestamp = device_status.timestamp_ms;
     // Query CC1312's device status.
     if (adsbee.subg_radio.Read(ObjectDictionary::Address::kAddrDeviceStatus, device_status)) {
         // We only update the device_status vars exposed publicly here. Other reads of device_status are for
@@ -135,13 +137,57 @@ bool CC1312::Update() {
         if (!in_bootloader_ && IsEnabled()) {
             adsbee.sync_pulse_service.Allow();  // The application just answered a status read.
         }
+#if ADSBEE_SUBGHZ_PROTOCOL != ADSBEE_SUBGHZ_PROTOCOL_FLARM
         // A new sync pulse's count, once, in one small un-acked write: there is no RP2040 -> CC1312 status write to
         // carry it. A lost write only costs this sync point.
         ObjectDictionary::SyncPulse pulse;
         if (adsbee.sync_pulse_service.TakeNewPulse(pulse)) {
             adsbee.subg_radio.Write(ObjectDictionary::Address::kAddrSyncPulse, pulse);
         }
+#endif
 
+#if ADSBEE_SUBGHZ_PROTOCOL == ADSBEE_SUBGHZ_PROTOCOL_FLARM
+        if (uint32_t(device_status.timestamp_ms - previous_device_timestamp) >= 0x80000000u)
+            adsbee.flarm_traffic.ResetSequence();
+        uint64_t utc_ms;
+        bool utc_valid = gnss->GetUTCUnixMs(utc_ms);
+        if (device_status.pending_raw_packets_len_bytes) {
+            if (device_status.pending_raw_packets_len_bytes != sizeof(FlarmBatch)) return false;
+            FlarmBatch batch;
+            uint32_t received_ms = get_time_since_boot_ms();
+            if (!adsbee.subg_radio.Read(ObjectDictionary::kAddrFlarmPackets, batch) ||
+                batch.version != 1 || batch.count > FlarmBatch::kCapacity) return false;
+            if (uint16_t lost = batch.dropped - flarm_packets_dropped_) {
+                flarm_packets_dropped_ = batch.dropped;
+                CONSOLE_WARNING("CC1312::Update", "CC1312 dropped %u FLARM packets.", lost);
+            }
+            uint16_t accepted = 0;
+            if (utc_valid) {
+                const auto& fix = gnss->fix();
+                bool reference_valid = gnss->HasValidFix();
+                int32_t lat = reference_valid ? AWBToDegE7(fix.latitude_awb) : 0;
+                int32_t lon = reference_valid ? AWBToDegE7(fix.longitude_awb) : 0;
+                for (unsigned i = 0; i < batch.count; ++i) {
+                    const auto& packet = batch.packets[i];
+                    if (adsbee.flarm_traffic.Ingest(packet, received_ms, utc_ms, reference_valid, lat, lon)) {
+                        ++accepted;
+                    } else {
+                        uint64_t rx_utc_ms = utc_ms - packet.age_ms;
+                        CONSOLE_INFO("CC1312::Update",
+                                     "FLARM packet %lu rejected: %s (receiver UTC %lu.%03u, age %u ms, %d dBm).",
+                                     (unsigned long)packet.sequence, adsbee.flarm_traffic.reject_reason(),
+                                     (unsigned long)(rx_utc_ms / 1000), (unsigned)(rx_utc_ms % 1000),
+                                     (unsigned)packet.age_ms, (int)packet.rssi_dbm);
+                    }
+                }
+            } else if (batch.count) {
+                CONSOLE_INFO("CC1312::Update", "FLARM: %u packets discarded, no GNSS UTC.", (unsigned)batch.count);
+            }
+            adsbee.aircraft_dictionary.RecordFlarmMetrics(batch.count, accepted);
+            ObjectDictionary::RollQueueRequest roll{.queue_id = ObjectDictionary::kQueueIDFlarmPackets, .num_items = batch.count};
+            if (!adsbee.subg_radio.Write(ObjectDictionary::kAddrRollQueue, roll, true)) return false;
+        }
+#else
         // Nothing queued: skip the packet array read, so an idle poll is one status read (as on the ESP32).
         more_raw_packets_pending_ = CompositeArray::RawPackets::MorePending(device_status.pending_raw_packets_len_bytes);
         raw_packets_arriving_ =
@@ -164,6 +210,7 @@ bool CC1312::Update() {
                 return false;
             }
         }
+#endif
 
     } else {
         BlockSyncPulses();  // The CC1312 may be resetting.
